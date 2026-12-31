@@ -45,6 +45,12 @@ function createComposition(args) {
 }
 
 // --- createTextLayer (from createTextLayer.jsx) ---
+// End of a new layer: after the given duration, otherwise the end of the comp
+function mcpSetNewLayerEnd(layer, comp, startTime, duration) {
+    if (duration > 0) { layer.outPoint = startTime + duration; }
+    else if (startTime < comp.duration) { layer.outPoint = comp.duration; }
+}
+
 function createTextLayer(args) {
     try {
         var compName = args.compName || "";
@@ -53,7 +59,7 @@ function createTextLayer(args) {
         var fontSize = args.fontSize || 72;
         var color = args.color || [1, 1, 1]; 
         var startTime = args.startTime || 0;
-        var duration = args.duration || 5; 
+        var duration = args.duration; // default: up to the end of the comp
         var fontFamily = args.fontFamily || "Arial";
         var alignment = args.alignment || "center"; 
         // A compName that does not exist is an error (no silent fall back to the active comp)
@@ -69,9 +75,10 @@ function createTextLayer(args) {
         else if (alignment === "center") { textDocument.justification = ParagraphJustification.CENTER_JUSTIFY; } 
         else if (alignment === "right") { textDocument.justification = ParagraphJustification.RIGHT_JUSTIFY; }
         textProp.setValue(textDocument);
+        if (args.name) { textLayer.name = String(args.name); } // otherwise After Effects names it after its text
         textLayer.property("Position").setValue(position);
         textLayer.startTime = startTime;
-        if (duration > 0) { textLayer.outPoint = startTime + duration; }
+        mcpSetNewLayerEnd(textLayer, comp, startTime, duration);
         return JSON.stringify({
             status: "success", message: "Text layer created successfully",
             layer: { name: textLayer.name, index: textLayer.index, type: "text", inPoint: textLayer.inPoint, outPoint: textLayer.outPoint, position: textLayer.property("Position").value }
@@ -92,7 +99,7 @@ function createShapeLayer(args) {
         var strokeColor = args.strokeColor || [0, 0, 0]; 
         var strokeWidth = args.strokeWidth || 0; 
         var startTime = args.startTime || 0;
-        var duration = args.duration || 5; 
+        var duration = args.duration; // default: up to the end of the comp
         var name = args.name || "Shape Layer";
         var points = args.points || 5; 
         // A compName that does not exist is an error (no silent fall back to the active comp)
@@ -128,7 +135,7 @@ function createShapeLayer(args) {
         }
         shapeLayer.property("Position").setValue(position);
         shapeLayer.startTime = startTime;
-        if (duration > 0) { shapeLayer.outPoint = startTime + duration; }
+        mcpSetNewLayerEnd(shapeLayer, comp, startTime, duration);
         return JSON.stringify({
             status: "success", message: "Shape layer created successfully",
             layer: { name: shapeLayer.name, index: shapeLayer.index, type: "shape", shapeType: shapeType, inPoint: shapeLayer.inPoint, outPoint: shapeLayer.outPoint, position: shapeLayer.property("Position").value }
@@ -143,7 +150,7 @@ function createCamera(args) {
     try {
         var compName = args.compName || "";
         var name = args.name || "Camera";
-        var zoom = args.zoom || 1777.78; // Default ~50mm equivalent
+        var zoom = args.zoom || 1777.78; // about 33 mm in a 1920 px wide comp
         var position = args.position; // Optional [x, y, z]
         var pointOfInterest = args.pointOfInterest; // Optional [x, y, z]
         var oneNode = args.oneNode || false; // If true, create a one-node camera (no point of interest)
@@ -159,9 +166,10 @@ function createCamera(args) {
             cameraLayer.autoOrient = AutoOrientType.NO_AUTO_ORIENT;
         }
 
-        if (position !== undefined && position !== null) {
-            cameraLayer.property("Position").setValue(position);
-        }
+        // addCamera only centres the point of interest and leaves the camera itself at x 0, y 0.
+        // At a distance of the zoom, layers at z 0 show at their real size.
+        if (position === undefined || position === null) { position = [centerPoint[0], centerPoint[1], -zoom]; }
+        cameraLayer.property("Position").setValue(position);
 
         if (pointOfInterest !== undefined && pointOfInterest !== null && !oneNode) {
             cameraLayer.property("Point of Interest").setValue(pointOfInterest);
@@ -495,7 +503,7 @@ function createSolidLayer(args) {
         var position = args.position; // default: the comp center (set once the comp is known)
         var size = args.size; 
         var startTime = args.startTime || 0;
-        var duration = args.duration || 5; 
+        var duration = args.duration; // default: up to the end of the comp
         var isAdjustment = args.isAdjustment || false; 
         // A compName that does not exist is an error (no silent fall back to the active comp)
         var comp = mcpFindComp(args);
@@ -510,7 +518,7 @@ function createSolidLayer(args) {
         }
         solidLayer.property("Position").setValue(position);
         solidLayer.startTime = startTime;
-        if (duration > 0) { solidLayer.outPoint = startTime + duration; }
+        mcpSetNewLayerEnd(solidLayer, comp, startTime, duration);
         return JSON.stringify({
             status: "success", message: isAdjustment ? "Adjustment layer created successfully" : "Solid layer created successfully",
             layer: { name: solidLayer.name, index: solidLayer.index, type: isAdjustment ? "adjustment" : "solid", inPoint: solidLayer.inPoint, outPoint: solidLayer.outPoint, position: solidLayer.property("Position").value, isAdjustment: solidLayer.adjustmentLayer }
