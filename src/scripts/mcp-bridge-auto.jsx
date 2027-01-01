@@ -87,7 +87,7 @@ function createTextLayer(args) {
     var textLayer = null; // removed again when a later step fails
     try {
         var compName = args.compName || "";
-        var text = args.text || "Text Layer";
+        var text = String(args.text || "Text Layer").replace(/\r\n|\n/g, "\r"); // After Effects breaks lines at \r
         var position = args.position; // default: the comp center (set once the comp is known)
         var fontSize = args.fontSize || 72;
         var color = args.color || [1, 1, 1]; 
@@ -604,7 +604,8 @@ function setLayerProperties(args) {
         var warnings = [];
         var known = { compName: 1, compIndex: 1, layerName: 1, layerIndex: 1, position: 1, scale: 1, rotation: 1,
             opacity: 1, startTime: 1, duration: 1, text: 1, fontFamily: 1, fontSize: 1, fillColor: 1, enabled: 1,
-            blendMode: 1, trackMatteType: 1, threeDLayer: 1, name: 1, locked: 1, outPoint: 1 };
+            blendMode: 1, trackMatteType: 1, threeDLayer: 1, name: 1, locked: 1, outPoint: 1,
+            inPoint: 1, motionBlur: 1, anchorPoint: 1, keepPosition: 1 };
         var wantsChange = false;
         for (var key in args) {
             if (!args.hasOwnProperty(key)) { continue; }
@@ -739,6 +740,11 @@ function setLayerProperties(args) {
         // --- General Property Handling ---
         var threeDLayer = args.threeDLayer;
         if (threeDLayer !== undefined && threeDLayer !== null) { layer.threeDLayer = !!threeDLayer; changedProperties.push("threeDLayer"); }
+        if (args.motionBlur !== undefined && args.motionBlur !== null) {
+            layer.motionBlur = !!args.motionBlur;
+            changedProperties.push("motionBlur");
+            if (args.motionBlur && !comp.motionBlur) { warnings.push("Motion blur is off for the composition, so it does not show yet; turn it on with set-composition-properties motionBlur: true"); }
+        }
         if (position !== undefined && position !== null) {
             var posProp = layer.property("Position");
             if (posProp.numKeys > 0) { while (posProp.numKeys > 0) { posProp.removeKey(1); } }
@@ -755,8 +761,23 @@ function setLayerProperties(args) {
             }
             changedProperties.push("rotation");
         }
+        // After scale and rotation, which decide how far the layer has to move to stay in place
+        if (args.anchorPoint !== undefined && args.anchorPoint !== null) {
+            mcpSetAnchor(layer, args.anchorPoint, args.keepPosition !== false && (position === undefined || position === null), comp.time);
+            changedProperties.push("anchorPoint");
+        }
         if (opacity !== undefined && opacity !== null) { layer.property("Opacity").setValue(opacity); changedProperties.push("opacity"); }
         if (startTime !== undefined && startTime !== null) { layer.startTime = startTime; changedProperties.push("startTime"); }
+        if (args.inPoint !== undefined && args.inPoint !== null) {
+            var keepOut = layer.outPoint; // After Effects moves the out point along with the in point
+            var newOut = (args.outPoint !== undefined && args.outPoint !== null) ? args.outPoint :
+                (duration > 0 ? ((startTime !== undefined && startTime !== null) ? startTime : layer.startTime) + duration : keepOut);
+            if (args.inPoint >= newOut) { throw new Error("inPoint " + args.inPoint + " is not before the out point " + mcpRound(newOut)); }
+            layer.inPoint = args.inPoint;
+            layer.outPoint = keepOut;
+            if (Math.abs(layer.inPoint - args.inPoint) > 0.0005) { warnings.push("The layer starts at " + mcpRound(layer.inPoint) + "s: its source has nothing earlier"); }
+            changedProperties.push("inPoint");
+        }
         if (duration !== undefined && duration !== null && duration > 0) {
             var actualStartTime = (startTime !== undefined && startTime !== null) ? startTime : layer.startTime;
             layer.outPoint = actualStartTime + duration;
@@ -794,6 +815,8 @@ function setLayerProperties(args) {
             outPoint: layer.outPoint,
             enabled: layer.enabled,
             locked: layer.locked,
+            motionBlur: layer.motionBlur,
+            anchorPoint: layer.property("Anchor Point") ? layer.property("Anchor Point").value : null,
             changedProperties: changedProperties
         };
         // Add text properties to the return object if it was a text layer
@@ -810,6 +833,7 @@ function setLayerProperties(args) {
         logToPanel("  Return Layer Info Font: " + (returnLayerInfo.fontFamily || "N/A")); 
         logToPanel("  TextDocument Font: " + (textDocument ? textDocument.font : "N/A"));
 
+        warnings = warnings.concat(mcpTakeLayerWarnings());
         return JSON.stringify({
             status: "success",
             message: changedProperties.length ? "Layer properties updated successfully" : "Nothing changed",
@@ -927,11 +951,7 @@ function setLayerKeyframe(args) {
 
         // A plain string on Source Text would replace the whole TextDocument with a single style:
         // change only the text of the value at that time and keep its character styles
-        if (property.matchName === "ADBE Text Document" && typeof value === "string") {
-            var docAtTime = property.valueAtTime(timeInSeconds, true);
-            mcpSetTextKeepStyles(docAtTime, value, null);
-            value = docAtTime;
-        }
+        value = mcpKeyValue(property, value, timeInSeconds);
         property.setValueAtTime(timeInSeconds, value);
         if (timeInSeconds < 0 || timeInSeconds >= comp.duration) {
             mcpAddLayerWarning("The keyframe at " + timeInSeconds + "s is outside the composition (0 - " + mcpRound(comp.duration) + "s)");
@@ -1880,6 +1900,10 @@ function setKeyframeEase(args) {
         var prop = mcpFindProperty(layer, args.propertyName);
         if (!prop.numKeys || prop.numKeys === 0) { throw new Error("Property '" + prop.name + "' has no keyframes"); }
         var easeType = args.easeType || "easyEase";
+        if (easeType !== "easyEase" && easeType !== "easeIn" && easeType !== "easeOut" && easeType !== "linear" && easeType !== "hold") {
+            throw new Error("Unknown easeType '" + easeType + "'. Use easyEase, easeIn, easeOut, linear or hold, or bezier [x1, y1, x2, y2]");
+        }
+        var curve = args.bezier ? mcpParseEase(args.bezier) : null;
         var influence = (args.influence !== undefined && args.influence !== null) ? args.influence : 33.33;
         if (influence < 0.1) { influence = 0.1; }
         if (influence > 100) { influence = 100; }
@@ -1895,7 +1919,15 @@ function setKeyframeEase(args) {
         for (var n = 0; n < keys.length; n++) {
             var key = keys[n];
             if (key < 1 || key > prop.numKeys) { throw new Error("Key index out of bounds: " + key); }
-            if (easeType === "linear") {
+            if (curve) {
+                if (key === prop.numKeys) {
+                    if (args.keyIndices && args.keyIndices.length) { mcpAddLayerWarning("Keyframe " + key + " is the last one: a curve shapes the movement to the next keyframe, so it was skipped"); }
+                    continue;
+                }
+                mcpApplyEase(prop, key, curve);
+            } else if (easeType === "hold") {
+                mcpApplyEase(prop, key, "hold");
+            } else if (easeType === "linear") {
                 prop.setInterpolationTypeAtKey(key, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.LINEAR);
             } else {
                 var dims = prop.keyInTemporalEase(key).length;
@@ -1910,7 +1942,7 @@ function setKeyframeEase(args) {
             }
             done.push(key);
         }
-        return JSON.stringify({ status: "success", message: "Applied '" + easeType + "' to " + done.length + " keyframe(s)", property: prop.name, layer: layer.name, keys: done, influence: influence }, null, 2);
+        return JSON.stringify({ status: "success", message: "Applied " + (curve ? "the curve [" + curve.join(", ") + "]" : "'" + easeType + "'") + " to " + done.length + " keyframe(s)", property: prop.name, layer: layer.name, keys: done, influence: (curve || easeType === "hold" || easeType === "linear") ? undefined : influence }, null, 2);
     } catch (error) {
         return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
     }
@@ -4977,6 +5009,445 @@ function mcpCompToLayerMap(layer, time) {
     };
 }
 
+// ===================== Keyframes with curves, layer order, nulls, paths =====================
+
+// Named curves as cubic-bezier control points, the way CSS and motion guides write them
+var MCP_CURVES = { easyEase: [0.3333, 0, 0.6667, 1], accelerate: [0.7, 0, 0.84, 0], decelerate: [0.16, 1, 0.3, 1], inOut: [0.76, 0, 0.24, 1] };
+
+// An ease argument: 'linear', 'hold', a named curve or [x1, y1, x2, y2]
+function mcpParseEase(ease) {
+    if (ease === "linear" || ease === "hold") { return ease; }
+    if (typeof ease === "string") {
+        if (MCP_CURVES.hasOwnProperty(ease)) { return MCP_CURVES[ease]; }
+        throw new Error("Unknown ease '" + ease + "'. Use linear, hold, easyEase, accelerate, decelerate, inOut or a cubic-bezier [x1, y1, x2, y2]");
+    }
+    if (!(ease instanceof Array) || ease.length !== 4) { throw new Error("A curve is [x1, y1, x2, y2], e.g. [0.16, 1, 0.3, 1]"); }
+    for (var i = 0; i < 4; i++) { if (typeof ease[i] !== "number" || isNaN(ease[i])) { throw new Error("A curve needs four numbers: [x1, y1, x2, y2]"); } }
+    if (ease[0] < 0 || ease[0] > 1 || ease[2] < 0 || ease[2] > 1) { throw new Error("x1 and x2 of a curve must be between 0 and 1"); }
+    return ease;
+}
+
+// How far a property goes from key k to key k + 1, in the units After Effects measures its speed in, per ease dimension
+function mcpKeyDistance(prop, k) {
+    var type = prop.propertyValueType, i, d, sum = 0;
+    if (type === PropertyValueType.SHAPE) { return [1]; } // progress between the two paths
+    var a = prop.keyValue(k), b = prop.keyValue(k + 1);
+    if (type === PropertyValueType.COLOR) {
+        for (i = 0; i < a.length; i++) { sum += (b[i] - a[i]) * (b[i] - a[i]); }
+        return [255 * Math.sqrt(sum)];
+    }
+    if (type === PropertyValueType.TwoD_SPATIAL || type === PropertyValueType.ThreeD_SPATIAL) {
+        // length of the motion path, which can be curved
+        var out = prop.keyOutSpatialTangent(k), inn = prop.keyInSpatialTangent(k + 1), prev = a, steps = 100;
+        for (var s = 1; s <= steps; s++) {
+            var t = s / steps, u = 1 - t, pt = [], seg = 0;
+            for (i = 0; i < a.length; i++) {
+                var o = out[i] || 0, n = inn[i] || 0;
+                pt[i] = u * u * u * a[i] + 3 * u * u * t * (a[i] + o) + 3 * u * t * t * (b[i] + n) + t * t * t * b[i];
+                seg += (pt[i] - prev[i]) * (pt[i] - prev[i]);
+            }
+            sum += Math.sqrt(seg);
+            prev = pt;
+        }
+        return [sum];
+    }
+    if (a instanceof Array) { d = []; for (i = 0; i < a.length; i++) { d.push(b[i] - a[i]); } return d; }
+    if (typeof a === "number") { return [b - a]; }
+    throw new Error("Property '" + prop.name + "' only takes hold keyframes");
+}
+
+// Shape the movement from key k to key k + 1. The other side of both keys stays as it is.
+function mcpApplyEase(prop, k, ease) {
+    var I = KeyframeInterpolationType;
+    if (ease === "hold") { prop.setInterpolationTypeAtKey(k, prop.keyInInterpolationType(k), I.HOLD); return; }
+    if (k >= prop.numKeys) { return; }
+    var type = ease === "linear" ? I.LINEAR : I.BEZIER;
+    if (!prop.isInterpolationTypeValid(type)) { throw new Error("Property '" + prop.name + "' only takes hold keyframes"); }
+    prop.setInterpolationTypeAtKey(k, prop.keyInInterpolationType(k), type);
+    prop.setInterpolationTypeAtKey(k + 1, type, prop.keyOutInterpolationType(k + 1));
+    if (ease === "linear") { return; }
+    for (var j = k; j <= k + 1; j++) { // otherwise one side drags the other side along
+        if (prop.keyTemporalAutoBezier(j)) { prop.setTemporalAutoBezierAtKey(j, false); }
+        if (prop.keyTemporalContinuous(j)) { prop.setTemporalContinuousAtKey(j, false); }
+    }
+    // A vertical handle (x 0) has no finite speed: a tiny width keeps its height
+    var x1 = Math.max(ease[0], 0.001), x2 = Math.min(ease[2], 0.999);
+    var time = prop.keyTime(k + 1) - prop.keyTime(k), dist = mcpKeyDistance(prop, k), out = [], inn = [];
+    var spatial = prop.propertyValueType === PropertyValueType.TwoD_SPATIAL || prop.propertyValueType === PropertyValueType.ThreeD_SPATIAL;
+    if (Math.min(ease[1], ease[3]) < 0 || Math.max(ease[1], ease[3]) > 1) {
+        if (spatial || prop.propertyValueType === PropertyValueType.COLOR || prop.propertyValueType === PropertyValueType.SHAPE) {
+            mcpAddLayerWarning("'" + prop.name + "' only follows curves with y1 and y2 between 0 and 1 in After Effects, so this movement differs from the curve and does not overshoot. To overshoot, add a keyframe past the target.");
+        }
+    }
+    for (var d = 0; d < prop.keyOutTemporalEase(k).length; d++) {
+        var v = (dist[d] || 0) / time, v1 = v * ease[1] / x1, v2 = v * (1 - ease[3]) / (1 - x2);
+        if (spatial) { v1 = Math.max(0, v1); v2 = Math.max(0, v2); }
+        out.push(new KeyframeEase(v1, Math.max(0.1, x1 * 100)));
+        inn.push(new KeyframeEase(v2, Math.max(0.1, (1 - x2) * 100)));
+    }
+    prop.setTemporalEaseAtKey(k, prop.keyInTemporalEase(k), out);
+    prop.setTemporalEaseAtKey(k + 1, inn, prop.keyOutTemporalEase(k + 1));
+}
+
+// A value from JSON as After Effects wants it: paths as Shape objects, text with its character styles kept
+function mcpKeyValue(prop, value, time) {
+    if (prop.propertyValueType === PropertyValueType.SHAPE) {
+        if (!value || !value.vertices) { throw new Error("A path value is { vertices: [[x, y], ...], inTangents, outTangents, closed }"); }
+        return mcpMakeShape(value);
+    }
+    if (prop.matchName === "ADBE Text Document" && typeof value === "string") {
+        var doc = prop.valueAtTime(time, true);
+        mcpSetTextKeepStyles(doc, value.replace(/\r\n|\n/g, "\r"), null);
+        return doc;
+    }
+    return value;
+}
+
+function mcpMakeShape(def) {
+    var v = def.vertices, n = v.length, closed = def.closed === true, i, inn = def.inTangents, out = def.outTangents;
+    if ((inn && inn.length !== n) || (out && out.length !== n)) { throw new Error("inTangents and outTangents need one entry per point"); }
+    if (def.smooth && !inn && !out) {
+        inn = []; out = [];
+        for (i = 0; i < n; i++) {
+            var a = v[i > 0 ? i - 1 : (closed ? n - 1 : 0)], b = v[i < n - 1 ? i + 1 : (closed ? 0 : n - 1)];
+            var end = !closed && (i === 0 || i === n - 1);
+            var tx = end ? 0 : (b[0] - a[0]) / 6, ty = end ? 0 : (b[1] - a[1]) / 6;
+            inn.push([-tx, -ty]); out.push([tx, ty]);
+        }
+    }
+    var s = new Shape();
+    s.vertices = v;
+    if (inn) { s.inTangents = inn; }
+    if (out) { s.outTangents = out; }
+    s.closed = closed;
+    return s;
+}
+
+function mcpKeyAt(prop, t) {
+    if (!prop.numKeys) { return 0; }
+    var k = prop.nearestKeyIndex(t);
+    return Math.abs(prop.keyTime(k) - t) < 0.0005 ? k : 0;
+}
+
+function setKeyframes(args) {
+    var undoOpen = false, prop = null, done = [], hadKeys = false, before = null;
+    try {
+        var comp = mcpFindComp(args);
+        var layer = mcpFindLayer(comp, args);
+        prop = mcpFindProperty(layer, args.propertyName);
+        if (prop.propertyType !== PropertyType.PROPERTY) { throw new Error("'" + args.propertyName + "' is a group, not a property. Give the path of a property in it, e.g. 'Effects/Gaussian Blur/Blurriness'"); }
+        if (!prop.canVaryOverTime) { throw new Error("Property '" + prop.name + "' cannot be keyframed"); }
+        var list = args.keyframes || [], keys = [], i, k;
+        if (!list.length) { throw new Error("keyframes is empty"); }
+        var common = mcpParseEase(args.ease === undefined || args.ease === null ? "linear" : args.ease);
+        for (i = 0; i < list.length; i++) {
+            var hasT = list[i].time !== undefined && list[i].time !== null, hasF = list[i].frame !== undefined && list[i].frame !== null;
+            if (hasT === hasF) { throw new Error("Keyframe " + (i + 1) + " needs either time (seconds) or frame"); }
+            if (list[i].value === undefined) { throw new Error("Keyframe " + (i + 1) + " has no value"); }
+            var t = hasT ? list[i].time : list[i].frame * comp.frameDuration;
+            keys.push({ t: t, v: list[i].value, e: (list[i].ease === undefined || list[i].ease === null) ? common : mcpParseEase(list[i].ease) });
+            if (t < 0 || t >= comp.duration) { mcpAddLayerWarning("The keyframe at " + mcpRound(t) + "s is outside the composition (0 - " + mcpRound(comp.duration) + "s)"); }
+        }
+        keys.sort(function (a, b) { return a.t - b.t; });
+        for (i = 1; i < keys.length; i++) { if (keys[i].t - keys[i - 1].t < 0.0005) { throw new Error("Two keyframes are at " + mcpRound(keys[i].t) + "s"); } }
+
+        // Checked before anything changes: removed keyframes cannot be brought back
+        if (!prop.isInterpolationTypeValid(KeyframeInterpolationType.BEZIER)) {
+            for (i = 0; i < keys.length; i++) {
+                if (keys[i].e instanceof Array) { throw new Error("Property '" + prop.name + "' only takes hold keyframes, so it cannot have a curve"); }
+            }
+        }
+
+        app.beginUndoGroup("MCP Set Keyframes");
+        undoOpen = true;
+        hadKeys = prop.numKeys > 0;
+        if (!hadKeys) { before = prop.value; }
+        for (i = 0; i < keys.length; i++) {
+            k = mcpKeyAt(prop, keys[i].t);
+            var step = { t: keys[i].t, old: k ? prop.keyValue(k) : null, existed: k > 0 };
+            prop.setValueAtTime(keys[i].t, mcpKeyValue(prop, keys[i].v, keys[i].t));
+            done.push(step);
+        }
+        // New keys first, old ones after: removing the last key of Time Remap would hide the property
+        if (args.replace !== false && hadKeys) {
+            for (k = prop.numKeys; k >= 1; k--) {
+                var keep = false;
+                for (i = 0; i < keys.length; i++) { if (Math.abs(prop.keyTime(k) - keys[i].t) < 0.0005) { keep = true; } }
+                if (!keep) { prop.removeKey(k); }
+            }
+        }
+        // Straight motion paths unless asked: After Effects' automatic curves make a layer drift past a hold
+        if (prop.propertyValueType === PropertyValueType.TwoD_SPATIAL || prop.propertyValueType === PropertyValueType.ThreeD_SPATIAL) {
+            for (i = 0; i < keys.length; i++) {
+                k = mcpKeyAt(prop, keys[i].t);
+                if (args.smoothPath) { prop.setSpatialAutoBezierAtKey(k, true); }
+                else {
+                    var zero = [], dims = prop.keyInSpatialTangent(k).length;
+                    for (var z = 0; z < dims; z++) { zero.push(0); }
+                    prop.setSpatialAutoBezierAtKey(k, false);
+                    prop.setSpatialContinuousAtKey(k, false);
+                    prop.setSpatialTangentsAtKey(k, zero, zero);
+                }
+            }
+        }
+        for (i = 0; i < keys.length; i++) {
+            k = mcpKeyAt(prop, keys[i].t);
+            if (keys[i].e === "linear" && !prop.isInterpolationTypeValid(KeyframeInterpolationType.LINEAR)) { continue; } // text: hold only
+            mcpApplyEase(prop, k, keys[i].e);
+        }
+        if (prop.expressionEnabled && prop.expression) {
+            mcpAddLayerWarning("'" + prop.name + "' has an active expression, which can override the keyframes. Remove it with set-expression and an empty expression.");
+        }
+        return JSON.stringify({ status: "success", message: "Set " + keys.length + " keyframe(s) on '" + prop.name + "' of '" + layer.name + "'",
+            layer: { name: layer.name, index: layer.index }, property: prop.name, totalKeys: prop.numKeys }, null, 2);
+    } catch (error) {
+        // Put things back: a half-made animation is worse than none
+        for (var r = done.length - 1; r >= 0; r--) {
+            try {
+                if (done[r].existed) { prop.setValueAtTime(done[r].t, done[r].old); }
+                else { prop.removeKey(mcpKeyAt(prop, done[r].t)); }
+            } catch (e1) {}
+        }
+        if (done.length && !hadKeys) { try { prop.setValue(before); } catch (e2) {} }
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    } finally {
+        if (undoOpen) { app.endUndoGroup(); }
+    }
+}
+
+function moveLayer(args) {
+    var undoOpen = false;
+    try {
+        var comp = mcpFindComp(args);
+        var layer = mcpFindLayer(comp, args), from = layer.index, given = 0;
+        if (args.to) { given++; } if (args.toIndex) { given++; } if (args.aboveLayer) { given++; } if (args.belowLayer) { given++; }
+        if (given !== 1) { throw new Error("Give exactly one of to ('top' or 'bottom'), toIndex, aboveLayer or belowLayer"); }
+        if (layer.locked) { throw new Error("Layer '" + layer.name + "' is locked. Unlock it with set-layer-properties locked: false first."); }
+        var ref = null;
+        if (args.aboveLayer || args.belowLayer) {
+            ref = mcpFindLayer(comp, { layerName: args.aboveLayer || args.belowLayer });
+            if (ref === layer) { throw new Error("A layer cannot be placed next to itself"); }
+        }
+        if (args.toIndex && (args.toIndex < 1 || args.toIndex > comp.numLayers)) { throw new Error("toIndex must be between 1 and " + comp.numLayers); }
+        if (args.to && args.to !== "top" && args.to !== "bottom") { throw new Error("to must be 'top' or 'bottom'"); }
+        app.beginUndoGroup("MCP Move Layer");
+        undoOpen = true;
+        if (args.to === "top") { layer.moveToBeginning(); }
+        else if (args.to === "bottom") { layer.moveToEnd(); }
+        else if (args.aboveLayer) { layer.moveBefore(ref); }
+        else if (args.belowLayer) { layer.moveAfter(ref); }
+        else if (args.toIndex < from) { layer.moveBefore(comp.layer(args.toIndex)); }
+        else if (args.toIndex > from) { layer.moveAfter(comp.layer(args.toIndex)); }
+        var order = [];
+        for (var i = 1; i <= comp.numLayers; i++) { order.push(comp.layer(i).name); }
+        return JSON.stringify({ status: "success", message: "'" + layer.name + "' moved from " + from + " to " + layer.index,
+            layer: { name: layer.name, index: layer.index }, previousIndex: from, order: order }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    } finally {
+        if (undoOpen) { app.endUndoGroup(); }
+    }
+}
+
+function createNull(args) {
+    var undoOpen = false, nul = null, source = null;
+    try {
+        var comp = mcpFindComp(args), kids = [], i;
+        var names = args.childLayerNames || [], idx = args.childLayerIndices || [];
+        for (i = 0; i < names.length; i++) { kids.push(mcpFindLayer(comp, { layerName: names[i] })); }
+        for (i = 0; i < idx.length; i++) { kids.push(mcpFindLayer(comp, { layerIndex: idx[i] })); }
+        for (i = 0; i < kids.length; i++) { if (kids[i].locked) { throw new Error("Layer '" + kids[i].name + "' is locked"); } }
+        app.beginUndoGroup("MCP Create Null");
+        undoOpen = true;
+        nul = comp.layers.addNull(comp.duration);
+        source = nul.source;
+        nul.name = args.name || "Null";
+        if (args.threeDLayer) { nul.threeDLayer = true; }
+        nul.property("Position").setValue(args.position || [comp.width / 2, comp.height / 2]);
+        var start = args.startTime || 0;
+        nul.startTime = start;
+        mcpSetNewLayerEnd(nul, comp, start, args.duration);
+        var linked = [];
+        for (i = 0; i < kids.length; i++) {
+            if (kids[i].parent) { mcpAddLayerWarning("'" + kids[i].name + "' was parented to '" + kids[i].parent.name + "'; its parent is now the null"); }
+            kids[i].parent = nul;
+            linked.push(kids[i].name);
+        }
+        return JSON.stringify({ status: "success", message: "Null '" + nul.name + "' created" + (linked.length ? ", parent of " + linked.length + " layer(s)" : ""),
+            layer: { name: nul.name, index: nul.index, type: "null", inPoint: nul.inPoint, outPoint: nul.outPoint, position: nul.property("Position").value, threeDLayer: nul.threeDLayer },
+            children: linked }, null, 2);
+    } catch (error) {
+        mcpRemoveQuietly(nul);
+        mcpRemoveQuietly(source);
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    } finally {
+        if (undoOpen) { app.endUndoGroup(); }
+    }
+}
+
+// Add Trim Paths to a shape layer (or to one of its groups), or change the one that is there
+function mcpTrimPaths(layer, args, comp) {
+    var contents = layer.property("ADBE Root Vectors Group"), i;
+    if (!contents) { throw new Error("Layer '" + layer.name + "' is not a shape layer"); }
+    if (args.groupName) {
+        var group = contents.property(args.groupName);
+        if (!group || group.matchName !== "ADBE Vector Group") { throw new Error("No shape group named '" + args.groupName + "' on '" + layer.name + "'"); }
+        contents = group.property("ADBE Vectors Group");
+    }
+    var s = (args.start === undefined || args.start === null) ? 0 : args.start, e = (args.end === undefined || args.end === null) ? 100 : args.end;
+    var an = args.animate, ease = null;
+    if (an) {
+        if (!(an.duration > 0)) { throw new Error("animate.duration must be above 0"); }
+        if (an.direction && an.direction !== "draw" && an.direction !== "erase") { throw new Error("animate.direction must be draw or erase"); }
+        if (an.from && an.from !== "start" && an.from !== "end" && an.from !== "center") { throw new Error("animate.from must be start, end or center"); }
+        ease = mcpParseEase(an.ease === undefined || an.ease === null ? "easyEase" : an.ease);
+    }
+    var trim = null, created = false;
+    for (i = 1; i <= contents.numProperties; i++) { if (contents.property(i).matchName === "ADBE Vector Filter - Trim") { trim = contents.property(i); break; } }
+    if (!trim) { trim = contents.addProperty("ADBE Vector Filter - Trim"); created = true; }
+    var pS = trim.property("ADBE Vector Trim Start"), pE = trim.property("ADBE Vector Trim End"), pO = trim.property("ADBE Vector Trim Offset");
+    function still(p, v) { while (p.numKeys) { p.removeKey(1); } p.setValue(v); }
+    function move(p, a, b) {
+        var t0 = an.startTime || 0, t1 = t0 + an.duration;
+        while (p.numKeys) { p.removeKey(1); }
+        p.setValueAtTime(t0, a); p.setValueAtTime(t1, b);
+        mcpApplyEase(p, 1, ease);
+        if (t1 > comp.duration) { mcpAddLayerWarning("The trim animation ends at " + mcpRound(t1) + "s, after the composition (" + mcpRound(comp.duration) + "s)"); }
+    }
+    // An existing trim keeps what is not given
+    if (an || created || args.start !== undefined) { still(pS, s); }
+    if (an || created || args.end !== undefined) { still(pE, e); }
+    if (args.offset !== undefined && args.offset !== null) { still(pO, args.offset); }
+    if (args.multipleShapes) { trim.property("ADBE Vector Trim Type").setValue(args.multipleShapes === "individually" ? 2 : 1); }
+    if (an) {
+        var erase = an.direction === "erase", from = an.from || "start", mid = (s + e) / 2;
+        if (from === "center") {
+            move(pS, erase ? s : mid, erase ? mid : s);
+            move(pE, erase ? e : mid, erase ? mid : e);
+        } else if (from === "start") {
+            if (erase) { move(pS, s, e); } else { move(pE, s, e); }
+        } else {
+            if (erase) { move(pE, e, s); } else { move(pS, e, s); }
+        }
+    }
+    return { name: trim.name, created: created, propertyPath: "Contents/" + (args.groupName ? args.groupName + "/Contents/" : "") + trim.name + "/End" };
+}
+
+function trimPaths(args) {
+    var undoOpen = false;
+    try {
+        var comp = mcpFindComp(args);
+        var layer = mcpFindLayer(comp, args);
+        app.beginUndoGroup("MCP Trim Paths");
+        undoOpen = true;
+        var info = mcpTrimPaths(layer, args, comp);
+        return JSON.stringify({ status: "success", message: (info.created ? "Added" : "Changed") + " Trim Paths on '" + layer.name + "'",
+            layer: { name: layer.name, index: layer.index }, trim: info }, null, 2);
+    } catch (error) {
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    } finally {
+        if (undoOpen) { app.endUndoGroup(); }
+    }
+}
+
+function createPathLayer(args) {
+    var undoOpen = false, layer = null;
+    try {
+        var comp = mcpFindComp(args), pts = args.points || [], i;
+        if (pts.length < 2) { throw new Error("points needs at least two points"); }
+        var caps = { butt: 1, round: 2, projecting: 3 }, joins = { miter: 1, round: 2, bevel: 3 };
+        var cap = caps[args.lineCap || "butt"], join = joins[args.lineJoin || "miter"];
+        if (!cap) { throw new Error("lineCap must be butt, round or projecting"); }
+        if (!join) { throw new Error("lineJoin must be miter, round or bevel"); }
+        var shape = mcpMakeShape({ vertices: pts, inTangents: args.inTangents, outTangents: args.outTangents, smooth: args.smooth, closed: args.closed });
+        app.beginUndoGroup("MCP Create Path Layer");
+        undoOpen = true;
+        layer = comp.layers.addShape();
+        layer.name = args.name || "Path";
+        var group = layer.property("ADBE Root Vectors Group").addProperty("ADBE Vector Group");
+        group.name = "Path";
+        var inGroup = group.property("ADBE Vectors Group");
+        var pathGroup = inGroup.addProperty("ADBE Vector Shape - Group");
+        pathGroup.name = "Path";
+        pathGroup.property("ADBE Vector Shape").setValue(shape);
+        var width = (args.strokeWidth === undefined || args.strokeWidth === null) ? 4 : args.strokeWidth;
+        if (width > 0) {
+            var stroke = inGroup.addProperty("ADBE Vector Graphic - Stroke");
+            stroke.name = "Stroke";
+            stroke.property("ADBE Vector Stroke Color").setValue(args.strokeColor || [1, 1, 1]);
+            stroke.property("ADBE Vector Stroke Width").setValue(width);
+            stroke.property("ADBE Vector Stroke Line Cap").setValue(cap);
+            stroke.property("ADBE Vector Stroke Line Join").setValue(join);
+            if (args.dash && args.dash.length) {
+                var dashes = stroke.property("ADBE Vector Stroke Dashes");
+                dashes.addProperty("ADBE Vector Stroke Dash 1").setValue(args.dash[0]);
+                dashes.addProperty("ADBE Vector Stroke Gap 1").setValue(args.dash.length > 1 ? args.dash[1] : args.dash[0]);
+            }
+        }
+        if (args.fillColor) {
+            var fill = inGroup.addProperty("ADBE Vector Graphic - Fill");
+            fill.name = "Fill";
+            fill.property("ADBE Vector Fill Color").setValue(args.fillColor);
+        } else if (!(width > 0)) { mcpAddLayerWarning("The path has no stroke and no fill, so it is invisible"); }
+        // The pivot is the middle of the points; path coordinates stay comp coordinates
+        var x0 = pts[0][0], x1 = x0, y0 = pts[0][1], y1 = y0;
+        for (i = 1; i < pts.length; i++) {
+            x0 = Math.min(x0, pts[i][0]); x1 = Math.max(x1, pts[i][0]); y0 = Math.min(y0, pts[i][1]); y1 = Math.max(y1, pts[i][1]);
+        }
+        var mid = [(x0 + x1) / 2, (y0 + y1) / 2];
+        layer.property("Anchor Point").setValue(mid);
+        layer.property("Position").setValue(mid);
+        var start = args.startTime || 0, trim = null;
+        layer.startTime = start;
+        mcpSetNewLayerEnd(layer, comp, start, args.duration);
+        if (args.animate) { trim = mcpTrimPaths(layer, { animate: args.animate }, comp); }
+        return JSON.stringify({ status: "success", message: "Path layer '" + layer.name + "' created",
+            layer: { name: layer.name, index: layer.index, type: "shape", inPoint: layer.inPoint, outPoint: layer.outPoint, position: layer.property("Position").value },
+            pathProperty: "Contents/Path/Contents/Path/Path", trim: trim }, null, 2);
+    } catch (error) {
+        mcpRemoveQuietly(layer);
+        return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
+    } finally {
+        if (undoOpen) { app.endUndoGroup(); }
+    }
+}
+
+// Set the anchor point ([x, y] in the layer, or a place like 'center' or 'bottomLeft'). With keep the layer stays
+// where it is, as with the Pan Behind tool.
+function mcpSetAnchor(layer, anchor, keep, time) {
+    var prop = layer.property("ADBE Transform Group").property("ADBE Anchor Point"), target = anchor, i, k;
+    if (!prop) { throw new Error("Layer '" + layer.name + "' has no anchor point"); }
+    if (typeof anchor === "string") {
+        var at = { topLeft: [0, 0], top: [0.5, 0], topRight: [1, 0], left: [0, 0.5], center: [0.5, 0.5], right: [1, 0.5], bottomLeft: [0, 1], bottom: [0.5, 1], bottomRight: [1, 1] }[anchor];
+        if (!at) { throw new Error("anchorPoint must be [x, y] or one of: center, top, bottom, left, right, topLeft, topRight, bottomLeft, bottomRight"); }
+        if (!layer.sourceRectAtTime) { throw new Error("Layer '" + layer.name + "' has no visible area; give anchorPoint as [x, y]"); }
+        var r = layer.sourceRectAtTime(time, false);
+        target = [r.left + r.width * at[0], r.top + r.height * at[1]];
+    }
+    var old = prop.valueAtTime(time, false);
+    if (target.length < 3) { target = [target[0], target[1], old.length > 2 ? old[2] : 0]; }
+    while (prop.numKeys) { prop.removeKey(1); }
+    prop.setValue(target);
+    if (!keep) { return; }
+    var tg = layer.property("ADBE Transform Group"), pos = tg.property("ADBE Position"), sc = tg.property("ADBE Scale"), rot = tg.property("ADBE Rotate Z");
+    var turned = false;
+    if (layer.threeDLayer) {
+        var o = tg.property("ADBE Orientation").value;
+        turned = o[0] !== 0 || o[1] !== 0 || o[2] !== 0 || tg.property("ADBE Rotate X").value !== 0 || tg.property("ADBE Rotate Y").value !== 0;
+    }
+    if (pos.dimensionsSeparated || turned || (pos.expressionEnabled && pos.expression)) {
+        mcpAddLayerWarning("The layer could not be kept in place (separated dimensions, a 3D turn or an expression on Position); check its position");
+        return;
+    }
+    if (sc.numKeys || rot.numKeys) { mcpAddLayerWarning("Scale or Rotation is animated: the layer is kept in place at " + mcpRound(time) + "s, and moves around its new anchor elsewhere"); }
+    var s = sc.valueAtTime(time, false), a = rot.valueAtTime(time, false) * Math.PI / 180;
+    var dx = (target[0] - old[0]) * s[0] / 100, dy = (target[1] - old[1]) * s[1] / 100;
+    var mx = dx * Math.cos(a) - dy * Math.sin(a), my = dx * Math.sin(a) + dy * Math.cos(a);
+    function shifted(v) { var n = [v[0] + mx, v[1] + my]; for (i = 2; i < v.length; i++) { n.push(v[i]); } return n; }
+    if (pos.numKeys) { for (k = 1; k <= pos.numKeys; k++) { pos.setValueAtKey(k, shifted(pos.keyValue(k))); } }
+    else { pos.setValue(shifted(pos.value)); }
+}
+
 function addMask(args) {
     var undoOpen = false;
     try {
@@ -5555,6 +6026,21 @@ function mcpDispatchRaw(command, args) {
             break;
         case "addTextAnimator":
             result = addTextAnimator(args);
+            break;
+        case "setKeyframes":
+            result = setKeyframes(args);
+            break;
+        case "moveLayer":
+            result = moveLayer(args);
+            break;
+        case "createNull":
+            result = createNull(args);
+            break;
+        case "trimPaths":
+            result = trimPaths(args);
+            break;
+        case "createPathLayer":
+            result = createPathLayer(args);
             break;
         case "addMask":
             result = addMask(args);

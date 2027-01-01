@@ -28,10 +28,14 @@ const server = new McpServer({
 // whichever tool runs, in blocks of their own, because tools parse or rewrite the first block of a bridge result.
 const pendingNotes: string[] = [];
 
+// The parameters of every tool, so batch and run-script can check the arguments of the same commands
+const toolShapes: Record<string, z.ZodRawShape> = {};
+
 // Registers a tool. Parameters it does not know are refused, and its schema says so: a misspelled one is an error instead
 // of being dropped without a word.
 function addTool<S extends z.ZodRawShape>(name: string, description: string, shape: S,
   run: (params: z.infer<z.ZodObject<S>>) => Promise<{ content: any[]; isError?: boolean }>) {
+  toolShapes[name] = shape;
   const handler = async (params: any) => {
     const res = await run(params);
     if (pendingNotes.length && Array.isArray(res?.content)) {
@@ -538,7 +542,7 @@ addTool(
       "setKeyframeEase", "addToRenderQueue", "saveProject", "batchCommands", "exportFrame",
       "setTextStyle", "listFonts", "setTrackMatte", "setBlendingMode", "precomposeLayers",
       "setParent", "addMarker", "listMarkers", "deleteMarker",
-      "addExpressionControl", "setExpression", "inspectLayers", "replaceText", "measureLayers", "deleteProjectItems", "exportContactSheet", "importFootage", "replaceFootage", "replaceLayerSource", "addItemToComp", "duplicateComposition", "getMasks", "addMask", "addTextAnimator", "renderPrecheck", "listRenderTemplates"
+      "addExpressionControl", "setExpression", "inspectLayers", "replaceText", "measureLayers", "deleteProjectItems", "exportContactSheet", "importFootage", "replaceFootage", "replaceLayerSource", "addItemToComp", "duplicateComposition", "getMasks", "addMask", "setKeyframes", "moveLayer", "createNull", "createPathLayer", "trimPaths", "addTextAnimator", "renderPrecheck", "listRenderTemplates"
     ];
     if (!allowedScripts.includes(script)) {
       return {
@@ -546,6 +550,10 @@ addTool(
         isError: true
       };
     }
+    const problems = script === "batchCommands"
+      ? batchProblems((parameters as any).commands)
+      : commandProblems(script, parameters as Record<string, unknown>);
+    if (problems.length) return refused(problems);
     return queueAndWait(script, parameters as Record<string, any>, 30000);
   }
 );
@@ -673,12 +681,16 @@ Available scripts:
 - getLayerInfo: Layers of a composition (compName or compIndex; default the active one): kind, timing, parent, position
 - createComposition: Create a new composition
 - createTextLayer / createShapeLayer / createSolidLayer / createCamera: New layers (use "create-text-layer", "create-shape-layer", "create-solid-layer", "create-camera")
+- createNull / createPathLayer: Null object as a parent; line, curve or free shape, optionally drawn over time (use "create-null", "create-path-layer")
+- trimPaths: Draw or erase the lines of a shape layer (use "trim-paths")
+- moveLayer: Stacking order of a layer (use "move-layer")
+- setKeyframes: All keyframes of a property with their curves in one call (use "set-keyframes")
 - setLayerProperties: Position, scale, rotation, opacity, timing, text, visibility, name and lock of a layer (use "set-layer-properties")
 - setLayerKeyframe: Set a keyframe for a layer property (Source Text keeps its character styles)
 - applyEffect: Apply an effect to a layer
 - applyEffectTemplate: Apply a predefined effect template to a layer
 - listEffects / deleteEffect: List or remove effects on a layer
-- setKeyframeEase: Easy Ease / Ease In / Ease Out / Linear on keyframes
+- setKeyframeEase: Easy Ease / Ease In / Ease Out / Linear / Hold or a cubic-bezier curve on existing keyframes
 - addToRenderQueue: Add a comp to the render queue (optionally render)
 - saveProject: Save the project (optionally to a new path)
 - batchCommands: Run several commands at once as one undo step (use the "batch" tool)
@@ -792,7 +804,7 @@ addTool(
     alignment: z.enum(["left", "center", "right"]).optional().describe("Paragraph alignment; position is this point of the text's baseline (default center)."),
     ...newLayerTiming
   },
-  async (params) => queueAndWait("createTextLayer", { ...params, text: params.text.replace(/\r\n|\n/g, "\r") })
+  async (params) => queueAndWait("createTextLayer", params)
 );
 
 addTool(
@@ -840,6 +852,103 @@ addTool(
     oneNode: z.boolean().optional().describe("One-node camera: no point of interest, aimed with its rotation (default false).")
   },
   async (params) => queueAndWait("createCamera", params)
+);
+
+// --- Keyframes, nulls, paths ---
+const bezierCurve = z.array(z.number()).length(4);
+const ease = z.union([z.enum(["linear", "hold", "easyEase", "accelerate", "decelerate", "inOut"]), bezierCurve]);
+const points2d = z.array(z.array(z.number()).length(2));
+const trimAnimation = z.strictObject({
+  startTime: z.number().min(0).optional().describe("Seconds (default 0)."),
+  duration: z.number().positive().describe("Seconds."),
+  direction: z.enum(["draw", "erase"]).optional().describe("draw (default): the line appears. erase: it disappears."),
+  from: z.enum(["start", "end", "center"]).optional().describe("Where it begins: the first point (default), the last point, or the middle outwards (erase: towards the middle)."),
+  ease: ease.optional().describe("Default easyEase; or a curve [x1, y1, x2, y2].")
+});
+
+addTool(
+  "set-keyframes",
+  "Animate one property in one call: all its keyframes with the curve of each movement. Works on transform, effect, mask, text and shape properties by name or path. By default the keyframes replace the ones the property had. If anything fails, nothing is changed. To animate several properties as one undo step, put several setKeyframes commands in batch.",
+  {
+    ...LayerIdentifierSchema,
+    propertyName: z.string().min(1).describe("'Position', 'Scale', 'Rotation', 'Opacity', 'Anchor Point', or a path like 'Effects/Gaussian Blur/Blurriness' or 'Contents/Path/Contents/Path/Path'."),
+    keyframes: z.array(z.strictObject({
+      time: z.number().optional().describe("Seconds (or use frame)."),
+      frame: z.number().int().optional().describe("Frame number, from 0 (or use time)."),
+      value: z.unknown().describe("Number, [x, y], color [r, g, b, 1] 0-1, text, or a path {vertices, inTangents, outTangents, closed}."),
+      ease: ease.optional().describe("Movement from this keyframe to the next one (default: the ease of the call).")
+    })).min(1).max(500),
+    ease: ease.optional().describe("Movement between keyframes that have no ease of their own: linear (default), hold, easyEase, accelerate (slow start, for exits), decelerate (fast start and long settle, for entrances), inOut (heavy, for cameras), or a cubic-bezier [x1, y1, x2, y2]."),
+    replace: z.boolean().optional().describe("Remove the property's other keyframes (default true). false adds to them."),
+    smoothPath: z.boolean().optional().describe("Position: round the motion path through the points (default false: straight lines).")
+  },
+  async (params) => queueAndWait("setKeyframes", params, 30000)
+);
+
+addTool(
+  "move-layer",
+  "Change the stacking order of a layer: to the top or bottom, to an index, or directly above or below another layer. Returns the new order; layer indices change.",
+  {
+    ...LayerIdentifierSchema,
+    to: z.enum(["top", "bottom"]).optional(),
+    toIndex: z.number().int().positive().optional().describe("New layer index (1 = top)."),
+    aboveLayer: z.string().min(1).optional().describe("Name of the layer it goes directly above."),
+    belowLayer: z.string().min(1).optional().describe("Name of the layer it goes directly below.")
+  },
+  async (params) => queueAndWait("moveLayer", params)
+);
+
+addTool(
+  "create-null",
+  "Create a null object, optionally as the parent of other layers, to move, scale or turn them together or to carry expression controls. The layers stay where they are.",
+  {
+    ...compTarget,
+    name: z.string().min(1).optional().describe("Layer name (default 'Null')."),
+    position: newLayerPosition,
+    threeDLayer: z.boolean().optional().describe("3D null, e.g. to move a camera or 3D layers."),
+    childLayerNames: z.array(z.string()).optional().describe("Layers to parent to the null, by name."),
+    childLayerIndices: z.array(z.number().int().positive()).optional().describe("Layers to parent to the null, by index (before the null is added)."),
+    ...newLayerTiming
+  },
+  async (params) => queueAndWait("createNull", params)
+);
+
+addTool(
+  "create-path-layer",
+  "Draw a line, curve or free shape as a shape layer, and optionally animate it being drawn (Trim Paths). Points are composition pixels. For rectangles, ellipses, polygons and stars use create-shape-layer.",
+  {
+    ...compTarget,
+    points: points2d.min(2).describe("[[x, y], ...] in comp pixels; two points make a straight line."),
+    smooth: z.boolean().optional().describe("Round the line through the points (default false: straight segments)."),
+    inTangents: points2d.optional().describe("Bezier handle before each point, relative to it."),
+    outTangents: points2d.optional().describe("Bezier handle after each point, relative to it."),
+    closed: z.boolean().optional().describe("Join the last point to the first (default false)."),
+    name: z.string().min(1).optional().describe("Layer name (default 'Path')."),
+    strokeColor: colorSchema("Line color (default white)"),
+    strokeWidth: z.number().min(0).optional().describe("Line width in pixels (default 4; 0 = no line)."),
+    lineCap: z.enum(["butt", "round", "projecting"]).optional().describe("Line ends (default butt)."),
+    lineJoin: z.enum(["miter", "round", "bevel"]).optional().describe("Corners (default miter)."),
+    dash: z.array(z.number().positive()).min(1).max(2).optional().describe("Dashed line: [dash, gap] in pixels."),
+    fillColor: colorSchema("Fill color (default no fill)"),
+    animate: trimAnimation.optional().describe("Draw or erase the line over time."),
+    ...newLayerTiming
+  },
+  async (params) => queueAndWait("createPathLayer", params)
+);
+
+addTool(
+  "trim-paths",
+  "Add Trim Paths to a shape layer, or change the one it has: show part of its lines, or animate them being drawn or erased. Replaces earlier keyframes of Start and End.",
+  {
+    ...LayerIdentifierSchema,
+    groupName: z.string().min(1).optional().describe("Only this shape group (default: everything on the layer)."),
+    start: z.number().min(0).max(100).optional().describe("Start in percent of the path (default 0)."),
+    end: z.number().min(0).max(100).optional().describe("End in percent of the path (default 100)."),
+    offset: z.number().optional().describe("Offset in degrees."),
+    multipleShapes: z.enum(["simultaneously", "individually"]).optional().describe("Trim several paths together or one after the other (default simultaneously)."),
+    animate: trimAnimation.optional().describe("Animate between start and end.")
+  },
+  async (params) => queueAndWait("trimPaths", params)
 );
 
 // Zod schema for keyframe value (more specific types might be needed depending on property)
@@ -978,12 +1087,13 @@ addTool(
 
 addTool(
   "set-keyframe-ease",
-  "Apply Easy Ease, Ease In, Ease Out or Linear interpolation to a property's keyframes. Waits for the result.",
+  "Change how a property moves between its existing keyframes: Easy Ease, Ease In, Ease Out, Linear, Hold (no movement until the next key), or any cubic-bezier curve with bezier, e.g. [0.16, 1, 0.3, 1] for a fast start with a long settle. To set keyframes and their curves together use set-keyframes.",
   {
     ...compTarget,
     ...layerTarget,
     propertyName: z.string().describe("Property name ('Position', 'Scale', 'Opacity', 'Rotation'...) or a path like 'Effects/Drop Shadow/Opacity'."),
-    easeType: z.enum(["easyEase", "easeIn", "easeOut", "linear"]).default("easyEase").describe("Type of easing."),
+    easeType: z.enum(["easyEase", "easeIn", "easeOut", "linear", "hold"]).default("easyEase").describe("Type of easing."),
+    bezier: bezierCurve.optional().describe("Curve [x1, y1, x2, y2] as in CSS cubic-bezier, for the movement from each chosen keyframe to the next one. Used instead of easeType and influence."),
     influence: z.number().min(0.1).max(100).optional().describe("Ease influence in percent (default 33.33; higher = smoother)."),
     keyIndices: z.array(z.number().int().positive()).optional().describe("1-based keyframe indices to change. Omit for all keyframes.")
   },
@@ -1184,7 +1294,7 @@ addTool(
 
 addTool(
   "set-layer-properties",
-  "Change a layer: name, lock, visibility, position, scale, rotation, opacity, 3D, start time, duration, and for text layers the text, font, size and fill color. Only the fields you pass change. A locked layer is refused unless locked: false is passed (then it is unlocked and changed); locked: true locks it after the other changes. Warns about unknown fields and duplicate layer names.",
+  "Change a layer: name, lock, visibility, position, scale, rotation, opacity, anchor point, 3D, motion blur, start time, in and out point, and for text layers the text, font, size and fill color. Only the fields you pass change. A locked layer is refused unless locked: false is passed (then it is unlocked and changed); locked: true locks it after the other changes. Warns about unknown fields and duplicate layer names.",
   {
     ...compTarget,
     ...layerTarget,
@@ -1198,7 +1308,14 @@ addTool(
     threeDLayer: z.boolean().optional(),
     startTime: z.number().optional().describe("Layer start time in seconds."),
     duration: z.number().positive().optional().describe("Sets the out point to start time + duration."),
+    inPoint: z.number().optional().describe("In point in seconds: trims the start of the layer, its content and out point stay where they are (startTime moves the whole layer)."),
     outPoint: z.number().optional().describe("Out point in seconds (instead of duration)."),
+    motionBlur: z.boolean().optional().describe("Motion blur switch of the layer. It shows only when the composition has motion blur on too (set-composition-properties)."),
+    anchorPoint: z.union([
+      z.enum(["center", "top", "bottom", "left", "right", "topLeft", "topRight", "bottomLeft", "bottomRight"]),
+      z.array(z.number()).min(2).max(3)
+    ]).optional().describe("Pivot of scale and rotation: a place on the visible content, or [x, y] in layer coordinates. Removes Anchor Point keyframes."),
+    keepPosition: z.boolean().optional().describe("With anchorPoint: move the layer so it stays where it is on screen (default true, unless position is given)."),
     text: z.string().optional().describe("Text layers: new text (use replace-text to find text by content)."),
     fontFamily: z.string().optional().describe("Text layers: PostScript font name (set-text-style checks the font is installed)."),
     fontSize: z.number().positive().optional(),
@@ -2059,7 +2176,7 @@ const batchableCommands = [
   "getProjectInfo", "listCompositions", "getLayerInfo",
   "addToRenderQueue", "saveProject", "exportFrame", "setTextStyle", "listFonts", "setTrackMatte",
   "setBlendingMode", "precomposeLayers", "setParent", "addMarker", "listMarkers", "deleteMarker",
-      "addExpressionControl", "setExpression", "inspectLayers", "replaceText", "measureLayers", "deleteProjectItems", "exportContactSheet", "importFootage", "replaceFootage", "replaceLayerSource", "addItemToComp", "duplicateComposition", "getMasks", "addMask", "addTextAnimator", "renderPrecheck", "listRenderTemplates"
+      "addExpressionControl", "setExpression", "inspectLayers", "replaceText", "measureLayers", "deleteProjectItems", "exportContactSheet", "importFootage", "replaceFootage", "replaceLayerSource", "addItemToComp", "duplicateComposition", "getMasks", "addMask", "setKeyframes", "moveLayer", "createNull", "createPathLayer", "trimPaths", "addTextAnimator", "renderPrecheck", "listRenderTemplates"
 ] as const;
 
 function expandHome(p: string): string {
@@ -2330,17 +2447,123 @@ addTool(
   }
 );
 
+// The tool whose parameters a bridge command takes
+const commandTools: Record<string, string> = {
+  createComposition: "create-composition", createTextLayer: "create-text-layer", createShapeLayer: "create-shape-layer",
+  createSolidLayer: "create-solid-layer", createCamera: "create-camera", createNull: "create-null",
+  createPathLayer: "create-path-layer", trimPaths: "trim-paths", moveLayer: "move-layer",
+  setLayerProperties: "set-layer-properties", setCompositionProperties: "set-composition-properties",
+  setLayerKeyframe: "setLayerKeyframe", setKeyframes: "set-keyframes", setKeyframeEase: "set-keyframe-ease",
+  applyEffect: "apply-effect", applyEffectTemplate: "apply-effect-template", listEffects: "list-effects", deleteEffect: "delete-effect",
+  duplicateLayer: "duplicate-layer", deleteLayer: "delete-layer", addToRenderQueue: "add-to-render-queue", saveProject: "save-project",
+  exportFrame: "export-frame", exportContactSheet: "export-contact-sheet", setTextStyle: "set-text-style", listFonts: "list-fonts",
+  setTrackMatte: "set-track-matte", setBlendingMode: "set-blending-mode", precomposeLayers: "precompose", setParent: "set-parent",
+  addMarker: "add-marker", listMarkers: "list-markers", deleteMarker: "delete-marker", addExpressionControl: "add-expression-control",
+  setExpression: "set-expression", inspectLayers: "inspect-layers", replaceText: "replace-text", measureLayers: "measure-layers",
+  deleteProjectItems: "delete-project-items", importFootage: "import-footage", replaceFootage: "replace-footage",
+  replaceLayerSource: "replace-layer-source", addItemToComp: "add-item-to-comp", duplicateComposition: "duplicate-composition",
+  getMasks: "get-masks", addMask: "add-mask", addTextAnimator: "add-text-animator"
+};
+
+// Parameters a command takes beyond those of its tool, and those of commands without a tool
+const anything = z.unknown().optional();
+const extraArgs: Record<string, z.ZodRawShape> = {
+  setLayerProperties: { blendMode: anything, trackMatteType: anything },
+  exportFrame: { previewSize: anything },
+  deleteProjectItems: { name: anything },
+  duplicateComposition: { folder: anything, nestedSuffix: anything },
+  getMasks: { compSpace: anything },
+  getLayerInfo: compTarget,
+  setLayerExpression: { ...LayerIdentifierSchema, propertyName: z.string(), expressionString: z.string() },
+  batchSetLayerProperties: { ...compTarget, operations: z.array(z.record(z.string(), z.unknown())).min(1) },
+  setLayerMask: {
+    ...LayerIdentifierSchema, maskExpansion: anything, maskFeather: anything, maskIndex: anything, maskMode: anything,
+    maskName: anything, maskOpacity: anything, maskPath: anything, maskRect: anything
+  }
+};
+
+// What is wrong with the arguments of a command; they are sent on as they are
+function commandProblems(command: string, args: Record<string, unknown> = {}): string[] {
+  const shape = toolShapes[commandTools[command]];
+  if (!shape && !extraArgs[command]) return [];
+  const given = Object.fromEntries(Object.entries(args).filter(([, v]) => v !== null && v !== undefined));
+  const full = { ...shape, ...extraArgs[command] };
+  const checked = z.strictObject(full).safeParse(given);
+  if (checked.success) return [];
+  return checked.error.issues.map(issue => {
+    const where = issue.path.length ? `${issue.path.join(".")}: ` : "";
+    const known = issue.code === "unrecognized_keys" && !issue.path.length ? ` (it takes: ${Object.keys(full).join(", ")})` : "";
+    return `${command}: ${where}${issue.message}${known}`;
+  });
+}
+
+function batchProblems(commands: unknown): string[] {
+  if (!Array.isArray(commands)) return ["batchCommands needs commands: [{command, args}, ...]"];
+  return commands.flatMap((c, i) => commandProblems(c?.command, c?.args ?? {}).map(p => `step ${i + 1}, ${p}`));
+}
+
+function refused(problems: string[]) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify({ status: "error", message: "Nothing was run: some arguments are wrong.", problems }, null, 2) }],
+    isError: true
+  };
+}
+
+// Commands that are run for what they tell, so a short batch reply keeps their whole result
+const readingCommands = new Set([
+  "getProjectInfo", "listCompositions", "getLayerInfo", "listEffects", "listFonts", "listMarkers", "inspectLayers", "measureLayers",
+  "getMasks", "exportFrame", "exportContactSheet", "replaceText", "renderPrecheck", "listRenderTemplates"
+]);
+
+// One line per step: what it made and what went wrong, without repeating every setting
+function shortBatchReply(text: string, commands: { command: string; args?: Record<string, unknown> }[]): string {
+  let reply: any;
+  try { reply = JSON.parse(text); } catch { return text; }
+  if (!Array.isArray(reply?.results)) return text;
+  const lines = reply.results.map((step: any, i: number) => {
+    const res = step.result ?? {};
+    const args = commands[i]?.args ?? {};
+    const readsStyle = step.command === "setTextStyle" && !res.changed?.length;
+    if (!step.ok || readingCommands.has(step.command) || args.dryRun || readsStyle) return JSON.stringify(step);
+    const short: any = { step: step.step, command: step.command, ok: true };
+    const made = res.duplicate ?? res.layerInParent ?? res.layer ?? res.composition ?? res.newComp;
+    if (made?.name !== undefined) short.name = made.name;
+    if (made?.index !== undefined) short.index = made.index;
+    const comp = res.newComp ?? (res.composition?.id !== undefined ? res.composition : undefined);
+    if (comp?.id !== undefined) short.compId = comp.id;
+    if (res.expressionError) short.expressionError = res.expressionError;
+    if (Array.isArray(res.driven)) {
+      const broken = res.driven.filter((d: any) => d.expressionError);
+      if (broken.length) short.expressionErrors = broken;
+    }
+    for (const key of ["file", "backup", "pathProperty", "note"]) if (res[key]) short[key] = res[key];
+    const warnings = res.warnings ?? res.warning;
+    if (Array.isArray(warnings) ? warnings.length : warnings) short.warnings = warnings;
+    return JSON.stringify(short);
+  });
+  const { results: _results, ...rest } = reply;
+  const head = JSON.stringify(rest);
+  return `${head.slice(0, -1)},"results":[\n${lines.join(",\n")}\n]}`;
+}
+
 addTool(
   "batch",
-  "Run several bridge commands in one go (one undo step in After Effects) and return all results. Each item uses the bridge command name and its args, e.g. {command:'setLayerKeyframe', args:{compIndex:1, layerIndex:1, propertyName:'Opacity', timeInSeconds:0, value:0}}.",
+  "Run several bridge commands in one go (one undo step in After Effects). Each item uses the bridge command name and its args, e.g. {command:'setKeyframes', args:{compName:'Intro', layerName:'Title', propertyName:'Opacity', keyframes:[{frame:0,value:0},{frame:12,value:100}]}}. The args are those of the matching tool (createTextLayer = create-text-layer) and are all checked first: if one is unknown or wrong, nothing is run.",
   {
     commands: z.array(z.object({
       command: z.enum(batchableCommands).describe("Bridge command name."),
       args: z.record(z.string(), z.unknown()).optional().describe("Arguments for the command.")
     })).min(1).max(100).describe("Commands to run, in order."),
-    stopOnError: z.boolean().default(true).describe("Stop at the first failing command (default true).")
+    stopOnError: z.boolean().default(true).describe("Stop at the first failing command (default true)."),
+    results: z.enum(["short", "full"]).default("short").describe("short (default): one line per step with names, indices, warnings and errors; commands that read something keep their whole result. full: everything.")
   },
-  async (params) => queueAndWait("batchCommands", params, 60000)
+  async ({ results, ...params }) => {
+    const problems = batchProblems(params.commands);
+    if (problems.length) return refused(problems);
+    const res = await queueAndWait("batchCommands", params, 60000);
+    if (results === "short") res.content[0].text = shortBatchReply(res.content[0].text, params.commands);
+    return res;
+  }
 );
 
 // ===================== Background renders (aerender) =====================

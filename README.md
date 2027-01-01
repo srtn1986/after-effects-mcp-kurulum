@@ -206,6 +206,11 @@ You can animate layers with:
 | `create-shape-layer`        | Rectangle, ellipse, polygon or star    |
 | `create-solid-layer`        | Create a solid or adjustment layer     |
 | `create-camera`             | Create a camera                        |
+| `create-null`               | Create a null, optionally as a parent  |
+| `create-path-layer`         | Line, curve or free shape, drawn over time |
+| `trim-paths`                | Draw or erase the lines of a shape layer |
+| `move-layer`                | Change the stacking order              |
+| `set-keyframes`             | All keyframes of a property with curves |
 | `run-script`                | Run a JS script inside AE              |
 | `get-results`               | Get script results                     |
 | `get-help`                  | Help for available commands            |
