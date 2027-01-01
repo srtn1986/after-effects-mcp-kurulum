@@ -202,6 +202,10 @@ You can animate layers with:
 | Command                     | Description                            |
 |-----------------------------|----------------------------------------|
 | `create-composition`        | Create a new composition               |
+| `create-text-layer`         | Create a text layer                    |
+| `create-shape-layer`        | Rectangle, ellipse, polygon or star    |
+| `create-solid-layer`        | Create a solid or adjustment layer     |
+| `create-camera`             | Create a camera                        |
 | `run-script`                | Run a JS script inside AE              |
 | `get-results`               | Get script results                     |
 | `get-help`                  | Help for available commands            |

@@ -27,18 +27,20 @@ const server = new McpServer({
 // Notes for the user of a tool (panel timer restarted, old panel version). They are added to the finished answer of
 // whichever tool runs, in blocks of their own, because tools parse or rewrite the first block of a bridge result.
 const pendingNotes: string[] = [];
-const registerTool = server.tool.bind(server) as (...args: any[]) => any;
-(server as any).tool = (...args: any[]) => {
-  const handler = args[args.length - 1];
-  args[args.length - 1] = async (...callArgs: any[]) => {
-    const res = await handler(...callArgs);
+
+// Registers a tool. Parameters it does not know are refused, and its schema says so: a misspelled one is an error instead
+// of being dropped without a word.
+function addTool<S extends z.ZodRawShape>(name: string, description: string, shape: S,
+  run: (params: z.infer<z.ZodObject<S>>) => Promise<{ content: any[]; isError?: boolean }>) {
+  const handler = async (params: any) => {
+    const res = await run(params);
     if (pendingNotes.length && Array.isArray(res?.content)) {
       return { ...res, content: [...res.content, ...pendingNotes.splice(0).map(n => ({ type: "text", text: "Note: " + n }))] };
     }
     return res;
   };
-  return registerTool(...args);
-};
+  server.registerTool(name, { description, inputSchema: z.strictObject(shape) as any }, handler as any);
+}
 
 // ES Modules replacement for __dirname
 const __filename = fileURLToPath(import.meta.url);
@@ -518,13 +520,13 @@ server.resource(
   }
 );
 
-// Add a tool for running read-only scripts
-server.tool(
+// Add a tool for running the bridge commands by name
+addTool(
   "run-script",
-  "Run a read-only script in After Effects",
+  "Run one of the bridge commands by its name (see get-help). Most of them change the project; only the get..., list..., inspect... and measure... commands just read. Prefer the dedicated tool when there is one: it checks the parameters.",
   {
-    script: z.string().describe("Name of the predefined script to run"),
-    parameters: z.record(z.string(), z.unknown()).optional().describe("Optional parameters for the script")
+    script: z.string().describe("Name of the command, e.g. 'getProjectInfo'"),
+    parameters: z.record(z.string(), z.unknown()).optional().describe("Arguments of the command")
   },
   async ({ script, parameters = {} }) => {
     const allowedScripts = [
@@ -549,7 +551,7 @@ server.tool(
 );
 
 // Add a tool to get the results from the last script execution
-server.tool(
+addTool(
   "get-results",
   "Get results from the last script executed in After Effects",
   {},
@@ -631,7 +633,7 @@ server.prompt(
 );
 
 // Add a tool to provide help and instructions
-server.tool(
+addTool(
   "get-help",
   "Get help on using the After Effects MCP integration",
   {},
@@ -670,9 +672,7 @@ Available scripts:
 - listCompositions: List all compositions in the project
 - getLayerInfo: Layers of a composition (compName or compIndex; default the active one): kind, timing, parent, position
 - createComposition: Create a new composition
-- createTextLayer: Create a new text layer
-- createShapeLayer: Create a new shape layer
-- createSolidLayer: Create a new solid layer
+- createTextLayer / createShapeLayer / createSolidLayer / createCamera: New layers (use "create-text-layer", "create-shape-layer", "create-solid-layer", "create-camera")
 - setLayerProperties: Position, scale, rotation, opacity, timing, text, visibility, name and lock of a layer (use "set-layer-properties")
 - setLayerKeyframe: Set a keyframe for a layer property (Source Text keeps its character styles)
 - applyEffect: Apply an effect to a layer
@@ -737,7 +737,7 @@ Note: The auto-running panel can be left open in After Effects to continuously l
 );
 
 // Add a tool specifically for creating compositions
-server.tool(
+addTool(
   "create-composition",
   "Create a new composition in After Effects with specified parameters",
   {
@@ -770,12 +770,84 @@ const layerTarget = {
 };
 const LayerIdentifierSchema = { ...compTarget, ...layerTarget };
 
+// --- New layers ---
+const colorSchema = (what: string) => z.array(z.number().min(0).max(1)).length(3).optional().describe(`${what} [r, g, b], each 0-1`);
+const newLayerTiming = {
+  startTime: z.number().optional().describe("Layer start in seconds (default 0)."),
+  duration: z.number().positive().optional().describe("Length in seconds (default: to the end of the composition).")
+};
+const newLayerPosition = z.array(z.number()).min(2).max(3).optional().describe("Position [x, y] in comp pixels (default: the center).");
+
+addTool(
+  "create-text-layer",
+  "Create a text layer on top of a composition. Starts from a plain style, not from what the Character panel was last set to; use set-text-style afterwards for tracking, stroke, leading or mixed styles.",
+  {
+    ...compTarget,
+    text: z.string().min(1).describe("The text; \\n starts a new line."),
+    name: z.string().min(1).optional().describe("Layer name (default: the text)."),
+    position: newLayerPosition,
+    fontSize: z.number().positive().optional().describe("Font size in pixels (default 72)."),
+    fontFamily: z.string().min(1).optional().describe("PostScript name ('ArialMT', 'Montserrat-Bold') or family name ('Arial', its Regular style). Default ArialMT. A font that is not installed is an error; list-fonts finds names."),
+    color: colorSchema("Text color (default white)"),
+    alignment: z.enum(["left", "center", "right"]).optional().describe("Paragraph alignment; position is this point of the text's baseline (default center)."),
+    ...newLayerTiming
+  },
+  async (params) => queueAndWait("createTextLayer", { ...params, text: params.text.replace(/\r\n|\n/g, "\r") })
+);
+
+addTool(
+  "create-shape-layer",
+  "Create a shape layer with one rectangle, ellipse, polygon or star on top of a composition.",
+  {
+    ...compTarget,
+    shapeType: z.enum(["rectangle", "ellipse", "polygon", "star"]).default("rectangle").describe("Kind of shape."),
+    name: z.string().min(1).optional().describe("Layer name (default 'Shape Layer')."),
+    size: z.array(z.number().positive()).length(2).optional().describe("[width, height] in pixels (default [200, 200]). Polygon and star use the width as their diameter."),
+    points: z.number().int().min(3).max(100).optional().describe("Corners of a polygon or points of a star (default 5)."),
+    position: newLayerPosition,
+    fillColor: colorSchema("Fill color (default red)"),
+    strokeColor: colorSchema("Outline color (default black); needs strokeWidth"),
+    strokeWidth: z.number().min(0).optional().describe("Outline width in pixels (default 0 = no outline)."),
+    ...newLayerTiming
+  },
+  async (params) => queueAndWait("createShapeLayer", params)
+);
+
+addTool(
+  "create-solid-layer",
+  "Create a solid (e.g. a background) or an adjustment layer on top of a composition.",
+  {
+    ...compTarget,
+    name: z.string().min(1).optional().describe("Layer name (default 'Solid Layer')."),
+    color: colorSchema("Solid color (default white); not used for an adjustment layer"),
+    size: z.array(z.number().int().min(1).max(30000)).length(2).optional().describe("[width, height] in pixels (default: the composition's size)."),
+    position: newLayerPosition,
+    isAdjustment: z.boolean().optional().describe("Make it an adjustment layer: its effects apply to all layers below."),
+    ...newLayerTiming
+  },
+  async (params) => queueAndWait("createSolidLayer", params)
+);
+
+addTool(
+  "create-camera",
+  "Create a camera in a composition. Only 3D layers react to it (set-layer-properties threeDLayer: true). By default it stands in front of the center at the distance of its zoom, so layers at z 0 keep their size.",
+  {
+    ...compTarget,
+    name: z.string().min(1).optional().describe("Layer name (default 'Camera')."),
+    zoom: z.number().positive().optional().describe("Zoom in pixels; higher is a longer lens (default 1777.78)."),
+    position: z.array(z.number()).length(3).optional().describe("[x, y, z] (default: center, z = -zoom)."),
+    pointOfInterest: z.array(z.number()).length(3).optional().describe("[x, y, z] the camera looks at (default the center at z 0); not for a one-node camera."),
+    oneNode: z.boolean().optional().describe("One-node camera: no point of interest, aimed with its rotation (default false).")
+  },
+  async (params) => queueAndWait("createCamera", params)
+);
+
 // Zod schema for keyframe value (more specific types might be needed depending on property)
 // Using z.any() for flexibility, but can be refined (e.g., z.array(z.number()) for position/scale)
 const KeyframeValueSchema = z.unknown().describe("The value for the keyframe (e.g., [x,y] for Position, [w,h] for Scale, angle for Rotation, percentage for Opacity)");
 
 // Tool for setting a layer keyframe
-server.tool(
+addTool(
   "setLayerKeyframe", // Corresponds to the function name in ExtendScript
   "Set a keyframe for a specific layer property at a given time.",
   {
@@ -794,7 +866,7 @@ server.tool(
 // --- BEGIN NEW EFFECTS TOOLS ---
 
 // Add a tool for applying effects to layers
-server.tool(
+addTool(
   "apply-effect",
   "Apply an effect to a layer in After Effects",
   {
@@ -810,7 +882,7 @@ server.tool(
 );
 
 // Add a tool for applying effect templates
-server.tool(
+addTool(
   "apply-effect-template",
   "Apply a predefined effect template to a layer in After Effects",
   {
@@ -871,28 +943,28 @@ async function queueAndWait(command: string, args: Record<string, any>, timeoutM
   };
 }
 
-server.tool(
+addTool(
   "delete-layer",
   "Delete a layer from a composition. Waits for the result.",
   { ...compTarget, ...layerTarget },
   async (params) => queueAndWait("deleteLayer", params)
 );
 
-server.tool(
+addTool(
   "duplicate-layer",
   "Duplicate a layer, optionally renaming the copy. Waits for the result.",
   { ...compTarget, ...layerTarget, newName: z.string().optional().describe("Optional name for the duplicate.") },
   async (params) => queueAndWait("duplicateLayer", params)
 );
 
-server.tool(
+addTool(
   "list-effects",
   "List the effects applied to a layer (index, name, matchName). Waits for the result.",
   { ...compTarget, ...layerTarget },
   async (params) => queueAndWait("listEffects", params)
 );
 
-server.tool(
+addTool(
   "delete-effect",
   "Remove an effect from a layer by its index or name. Waits for the result.",
   {
@@ -904,7 +976,7 @@ server.tool(
   async (params) => queueAndWait("deleteEffect", params)
 );
 
-server.tool(
+addTool(
   "set-keyframe-ease",
   "Apply Easy Ease, Ease In, Ease Out or Linear interpolation to a property's keyframes. Waits for the result.",
   {
@@ -920,7 +992,7 @@ server.tool(
 
 const rgb = z.array(z.number().min(0).max(255)).length(3).describe("[r, g, b] in 0-1 (or 0-255).");
 
-server.tool(
+addTool(
   "set-text-style",
   "Change the text and style of a text layer: content, font, size, fill and stroke color, tracking, leading, justification, caps and faux bold/italic. Only the fields you pass are changed; with no fields it only reads the current style. Style fields can apply to part of the text (characterStart/characterEnd or matchText, AE 24.3+). When the text changes, mixed character styles are kept (word by word when the word count stays the same). If Source Text has keyframes, all of them get the change. Returns the style After Effects actually applied (styleRuns lists each style part), and warns if the font was substituted.",
   {
@@ -950,7 +1022,7 @@ server.tool(
   async (params) => queueAndWait("setTextStyle", params)
 );
 
-server.tool(
+addTool(
   "list-fonts",
   "Search the fonts installed for After Effects (needs AE 24.0+). Returns family, style and the PostScript name to pass to set-text-style.",
   {
@@ -960,7 +1032,7 @@ server.tool(
   async (params) => queueAndWait("listFonts", params, 30000)
 );
 
-server.tool(
+addTool(
   "set-track-matte",
   "Use another layer as the track matte of a layer (alpha, alpha inverted, luma, luma inverted), or remove it with matteType 'none'. On AE 2023+ the matte can be anywhere in the comp; on older versions it must sit directly above the target. The matte layer's video is turned off unless hideMatte is false; when a matte is removed or replaced, the old matte layer's video is turned back on (unless another layer still uses it as a matte, or restoreMatte is false).",
   {
@@ -985,7 +1057,7 @@ const blendModes = [
   "stencilAlpha", "stencilLuma", "silhouetteAlpha", "silhouetteLuma", "alphaAdd", "luminescentPremul"
 ] as const;
 
-server.tool(
+addTool(
   "set-blending-mode",
   "Set the blending mode (Mode column) of a layer, e.g. screen, add, multiply, overlay, softLight. Returns the previous and the new mode.",
   {
@@ -996,7 +1068,7 @@ server.tool(
   async (params) => queueAndWait("setBlendingMode", params)
 );
 
-server.tool(
+addTool(
   "precompose",
   "Move layers of a composition into a new composition (Layer > Pre-compose). Returns the new comp (with its compIndex for other tools) and the precomp layer that replaces them. Layer indices in the parent comp change afterwards.",
   {
@@ -1009,7 +1081,7 @@ server.tool(
   async (params) => queueAndWait("precomposeLayers", params)
 );
 
-server.tool(
+addTool(
   "set-parent",
   "Parent a layer to another layer (like the pick whip), or remove its parent. By default the layer stays where it is on screen; refuses loops. Returns the position before and after (positions of parented layers are relative to the parent).",
   {
@@ -1029,7 +1101,7 @@ const markerTarget = {
   layerName: z.string().optional().describe("Layer name for a layer marker. Omit layerIndex and layerName for a composition marker (AE 2023+).")
 };
 
-server.tool(
+addTool(
   "add-marker",
   "Add a marker to a composition (no layer given, AE 2023+) or to a layer, with a comment, duration and label color. A marker already at that time is replaced.",
   {
@@ -1045,14 +1117,14 @@ server.tool(
   async (params) => queueAndWait("addMarker", params)
 );
 
-server.tool(
+addTool(
   "list-markers",
   "List the markers of a composition (no layer given, AE 2023+) or of a layer: index, time, frame, comment, duration and label.",
   markerTarget,
   async (params) => queueAndWait("listMarkers", params)
 );
 
-server.tool(
+addTool(
   "delete-marker",
   "Remove markers from a composition (no layer given, AE 2023+) or a layer, by index, time, exact comment, or all.",
   {
@@ -1065,7 +1137,7 @@ server.tool(
   async (params) => queueAndWait("deleteMarker", params)
 );
 
-server.tool(
+addTool(
   "add-expression-control",
   "Add an expression control effect (slider, angle, checkbox, color, point, point3d, layer, dropdown) to a layer, or update its value if a control with that name already exists. Optionally drive properties on this or other layers with it in the same call. Returns the expression reference to use, e.g. effect(\"Speed\")(1), and any expression errors.",
   {
@@ -1085,7 +1157,7 @@ server.tool(
   async (params) => queueAndWait("addExpressionControl", params)
 );
 
-server.tool(
+addTool(
   "set-expression",
   "Set or remove (empty string) an expression on any layer property, found by name or by path like 'Effects/Glow/Glow Radius'. Evaluates it and returns After Effects' expression error, if any, plus the resulting value.",
   {
@@ -1097,7 +1169,7 @@ server.tool(
   async (params) => queueAndWait("setExpression", params)
 );
 
-server.tool(
+addTool(
   "inspect-layers",
   "Read-only: list a composition's layers with kind (text, precomp, shape, solid, null...), timing (startTime, in/out), parent and track matte. Text layers include their text, font, Source Text keyframes and expression; precomp layers include their source comp and, with depth, its layers. Works on any comp, not only the active one.",
   {
@@ -1110,7 +1182,7 @@ server.tool(
   async (params) => queueAndWait("inspectLayers", params, 30000)
 );
 
-server.tool(
+addTool(
   "set-layer-properties",
   "Change a layer: name, lock, visibility, position, scale, rotation, opacity, 3D, start time, duration, and for text layers the text, font, size and fill color. Only the fields you pass change. A locked layer is refused unless locked: false is passed (then it is unlocked and changed); locked: true locks it after the other changes. Warns about unknown fields and duplicate layer names.",
   {
@@ -1135,7 +1207,7 @@ server.tool(
   async (params) => queueAndWait("setLayerProperties", params)
 );
 
-server.tool(
+addTool(
   "replace-text",
   "Find text layers by their content, in the whole project or in one composition and the precomps inside it, and replace the text (static value and every Source Text keyframe). Use dryRun first to see what would change. Mixed character styles are kept: unchanged characters keep their style and the new text takes the style of the text it replaces. Reports where each match is, which comps use that comp, and layers renamed.",
   {
@@ -1152,7 +1224,7 @@ server.tool(
   async (params) => queueAndWait("replaceText", params, 60000)
 );
 
-server.tool(
+addTool(
   "measure-layers",
   "Measure the real size and position of text (or any) layers as they appear in the composition: left, right, top, bottom, width, height and center in comp pixels, with parents, scale and rotation applied. A precomp layer is measured by its visible content (e.g. the text inside it), not its frame. With several layers it also gives the left-to-right gaps and the combined box, e.g. to close the space between two words or center them. Read-only (uses a temporary helper effect that is removed again).",
   {
@@ -1168,7 +1240,7 @@ server.tool(
   async (params) => queueAndWait("measureLayers", params, 30000)
 );
 
-server.tool(
+addTool(
   "run-extendscript",
   "Run ExtendScript code in After Effects safely, for anything no other tool covers (import or replace footage, duplicate comps, read mask points...). The code is the body of a function: use `return` to send a value back (plain values, arrays and objects; After Effects objects come back as {type, name, id}). `log(...)` collects messages. Build text with `str(x)` instead of `'...' + x` when x may be an Error or an array (e.g. `str(e)` in a catch, `str(prop.keyValue(1))`): plain concatenation of those can stop the script or open a dialog even inside try/catch. Errors never open After Effects' 'Unable to execute script' dialog (which blocks AE and the MCP until someone clicks OK): they come back as JSON with the message and the line number in your code; syntax errors are reported before anything runs. alert/confirm/prompt are replaced so they cannot open dialogs, After Effects' own warning dialogs are suppressed (suppressDialogs), and all changes are one Undo step. Known traps: after `addProperty` on a group, references taken earlier from that group are invalid ('Object is invalid'), so fetch them again; removing the last Time Remap keyframe with `removeKey` hides the property ('property is hidden'), so add the new keyframe first; setting `inPoint` also moves `outPoint`, and `timeRemapEnabled = true` can leave it too long, so set `outPoint` last and check it. Variables stay local. Prefer the dedicated tools when one exists. Waits for the result.",
   {
@@ -1183,7 +1255,7 @@ server.tool(
 
 const itemById = z.number().int().positive().optional();
 
-server.tool(
+addTool(
   "apply-lut",
   "Apply a .cube LUT file to one or more layers with Lumetri Color, without the file window that blocks scripts. The LUT is stored inside the effect (as when it is chosen by hand), so the project keeps working if the file is moved. The effect is named 'LUT: <file>'; running it again on a layer replaces the LUT applied before (replace: false adds a second one). Use position 'first' for a camera/log conversion that must come before the other effects. One undo step.",
   {
@@ -1294,7 +1366,7 @@ if (failure) { throw failure; }
 return { composition: comp.name, lut: args.lut, layers: out };
 `;
 
-server.tool(
+addTool(
   "import-footage",
   "Import files into the project: video, images, audio, image sequences (sequence: true with the first frame) and layered PSD/AI files as comps (importAs). Paths may start with ~. A file that is already in the project is reused instead of imported again (allowDuplicates: true imports it again). Checks that every file exists before importing anything. Returns the new items (id, name, size, duration). One undo step.",
   {
@@ -1308,7 +1380,7 @@ server.tool(
   async (params) => queueAndWait("importFootage", { ...params, files: params.files.map(expandHome) }, 120000)
 );
 
-server.tool(
+addTool(
   "replace-footage",
   "Point a footage item to another file (File > Replace Footage): every layer that uses it shows the new file and keeps its keyframes and effects. Warns when the size or duration changes. One undo step.",
   {
@@ -1320,7 +1392,7 @@ server.tool(
   async (params) => queueAndWait("replaceFootage", { ...params, file: expandHome(params.file) }, 60000)
 );
 
-server.tool(
+addTool(
   "replace-layer-source",
   "Replace the source of one layer with another project item (like Alt/Option-dragging in After Effects): the layer keeps its transform, effects, masks and keyframes. Unlike replace-footage, only this layer changes. Expressions that refer to the old source are fixed by default. One undo step.",
   {
@@ -1333,7 +1405,7 @@ server.tool(
   async (params) => queueAndWait("replaceLayerSource", params)
 );
 
-server.tool(
+addTool(
   "add-item-to-comp",
   "Add a project item (footage, comp, solid) to a comp as a new layer. By default it goes on top at time 0; set startTime, layerName, position, or place it with aboveLayer / belowLayer / moveToIndex. One undo step.",
   {
@@ -1350,7 +1422,7 @@ server.tool(
   async (params) => queueAndWait("addItemToComp", params)
 );
 
-server.tool(
+addTool(
   "duplicate-composition",
   "Duplicate a composition. By default nested comps are shared with the original (as in After Effects' Duplicate); duplicateNested: true also duplicates every nested comp (recursively) and points the copy to them, so the copy can be changed without touching the original (e.g. for a new version or language). One undo step.",
   {
@@ -1363,7 +1435,7 @@ server.tool(
   async (params) => queueAndWait("duplicateComposition", params, 60000)
 );
 
-server.tool(
+addTool(
   "get-masks",
   "Read a layer's masks: name, mode, inverted, closed, path vertices and bezier tangents, opacity, feather, expansion, number of path keyframes and bounds, at the current or a given time. Vertices are in layer coordinates; compSpace: true also gives them in comp coordinates. Read-only.",
   {
@@ -1376,7 +1448,7 @@ server.tool(
   async (params) => queueAndWait("getMasks", params, 30000)
 );
 
-server.tool(
+addTool(
   "track-region",
   "Track an area of a video layer (position, scale and rotation) and pin something to it, e.g. put the clean product label back over a label that AI video garbled. Mark the area with a mask drawn on the video layer at the reference time (or give region in layer pixels); pick an area with detail that stays visible. The video file is analysed with ffmpeg (no After Effects tracker), forward and backward from the reference time. Creates a null parented to the video layer with Position/Scale/Rotation keys on every frame (origin = centre of the area); with imagePath the image is imported, parented to the null and fitted to the area. With perspective: true the four corners are tracked (for surfaces that tilt toward or away from the camera): the image gets a Corner Pin with keys on every frame and the null also carries the corners as Point Controls. With surface 'cylinder' the area is a label around an upright jar, bottle or can: mark it from silhouette to silhouette, label top to label bottom; the label's real edges are measured on every frame and averaged over time (oval jars and soft footage included), the turning of the cylinder is tracked, and the image is wrapped around it (precomp with the flat image + Bezier Warp keys on every frame). The image is centred between the visible edges at the reference time; when the jar's front is not there (jar seen from the side), let the user draw a small shape on it and pass centerLayer (or centerOn), and centerPart for the part of the image (e.g. the logo) that has to sit on that line. Frames where the match was weak are interpolated and marked on the null. The mask is set to mode None so it does not cut the video. Returns the match quality per range; check the result with export-frame or export-contact-sheet. On a cylinder the light and the softness (focus) of the old label are measured and given to the new one (matchLight, matchBlur; editable layers in the flat comp and a keyed Gaussian Blur); for something standing in front of the area pass its matte video as foregroundMatte (e.g. a black and white Magic Mask render from DaVinci): the matte is steadied on the object's own texture, cleaned, freed of the old background's color at its edge and placed above the image as a foreground layer. The rim of the old label is painted over with what is right outside it (cleanPlate), so it does not shine through the new one's soft edge.",
   {
@@ -1763,7 +1835,7 @@ server.tool(
 );
 
 const point2 = z.tuple([z.number(), z.number()]);
-server.tool(
+addTool(
   "add-handwriting",
   "Write text by hand, Turkish letters included. style 'pen' (default): the text is drawn stroke by stroke with a single-line pen (built-in Hershey script or print letters), one shape layer per line, with small natural variations and pauses between strokes, letters, words and lines; each pen stroke is a path and one Trim Paths (Individually) is keyed on End, so color, width and timing stay editable. style 'outline': any installed font (fontName, PostScript name from list-fonts); the letter outlines are drawn at constant pen speed (Create Shapes from Text + Trim Paths) and each letter's fill fades in when its outline is done. Returns the layers and when the writing starts and ends.",
   {
@@ -1844,7 +1916,7 @@ server.tool(
   }
 );
 
-server.tool(
+addTool(
   "add-text-animator",
   "Add a text animator to a text layer: the properties are applied to the selected characters (words, lines), and animate turns it into an entrance or exit that sweeps through the text, e.g. properties {opacity: 0, position: [0, 40], blur: 8} with animate {direction: 'in', duration: 1}. softness 0 is a hard typewriter step; higher values fade each letter in over part of the text. order random reveals letters in random order. For full control use selector 'expression' with amountExpression (0-100 per character; textIndex, textTotal and time are available). An animator with the same name on the layer is replaced. One undo step.",
   {
@@ -1883,7 +1955,7 @@ server.tool(
   async (params) => queueAndWait("addTextAnimator", params, 30000)
 );
 
-server.tool(
+addTool(
   "add-mask",
   "Add a mask to a layer, or change an existing one by maskName: rectangle (optionally rounded), ellipse, polygon (straight corners) or path (bezier, tangents relative to their vertex). Coordinates are in layer space, or comp space with space: 'comp' (converted through the layer's transform and parents). With time the path is set as a keyframe, so calling it again with another time animates the mask. Also sets mode, inverted, feather, opacity, expansion, color. One undo step; returns the mask as get-masks reads it.",
   {
@@ -1910,7 +1982,7 @@ server.tool(
   async (params) => queueAndWait("addMask", params, 30000)
 );
 
-server.tool(
+addTool(
   "set-composition-properties",
   "Change composition settings: name, size, pixel aspect, frame rate, duration, background color, work area, motion blur and frame blending switches. All values are checked before anything changes; unknown options are an error. Returns the resulting settings.",
   {
@@ -1931,9 +2003,9 @@ server.tool(
   async (params) => queueAndWait("setCompositionProperties", params)
 );
 
-server.tool(
+addTool(
   "delete-project-items",
-  "Delete compositions, folders, footage or solids from the project panel, by name or id (ids come from getProjectInfo / listCompositions). Safe by default: nothing is deleted if a name is missing or matches several items, if a folder is not empty, or if an item is still used as a layer in a comp that stays; force: true deletes those too. Use dryRun to see what would go. All deletions are one undo step.",
+  "Delete compositions, folders, footage or solids from the project panel, by name or id (ids come from getProjectInfo / listCompositions). Safe by default: nothing is deleted if a name is missing or matches several items, if a folder holds items that are not on the list, or if an item is still used as a layer in a comp that stays; force: true deletes those too. Use dryRun to see what would go. All deletions are one undo step.",
   {
     names: z.array(z.string()).optional().describe("Names of the items to delete. A name must match exactly one item (narrow it with type, or use itemIds)."),
     itemIds: z.array(z.number().int().positive()).optional().describe("Project item ids to delete."),
@@ -1944,7 +2016,7 @@ server.tool(
   async (params) => queueAndWait("deleteProjectItems", params)
 );
 
-server.tool(
+addTool(
   "add-to-render-queue",
   "Add a composition to the render queue, optionally set the output file and templates, and optionally start rendering. startRender renders inside After Effects and blocks it until it finishes; to render in the background with progress use the render tool (wholeQueue renders everything queued here).",
   {
@@ -1967,7 +2039,7 @@ server.tool(
   }
 );
 
-server.tool(
+addTool(
   "save-project",
   "Save the current After Effects project. Without a path the project must already have a file; with a path it is saved (as) to that .aep file. Before a file is overwritten, the version on disk is copied to a _backup folder next to it (<name>_YYYYMMDD_HHMMSS.aep); only the newest backups are kept.",
   {
@@ -2025,7 +2097,7 @@ async function waitForFile(filePath: string, timeoutMs: number): Promise<boolean
   return fs.existsSync(filePath) && fs.statSync(filePath).size > 0;
 }
 
-server.tool(
+addTool(
   "export-frame",
   "Render one frame of a composition to a PNG file and return the image, so the result can be checked visually. Defaults to the active composition at the current time.",
   {
@@ -2230,7 +2302,7 @@ async function withImage(res: Awaited<ReturnType<typeof queueAndWait>>, outputPa
   };
 }
 
-server.tool(
+addTool(
   "export-contact-sheet",
   "Render several evenly spaced frames of a composition into one PNG grid (contact sheet) and return the image, to see a whole animation in one call. Each cell is labelled with timecode and frame number. Renders once, through a temporary comp that is removed again. Defaults to 8 frames from the first to the last frame of the active composition.",
   {
@@ -2258,7 +2330,7 @@ server.tool(
   }
 );
 
-server.tool(
+addTool(
   "batch",
   "Run several bridge commands in one go (one undo step in After Effects) and return all results. Each item uses the bridge command name and its args, e.g. {command:'setLayerKeyframe', args:{compIndex:1, layerIndex:1, propertyName:'Opacity', timeInSeconds:0, value:0}}.",
   {
@@ -2542,7 +2614,7 @@ const textResult = (obj: unknown, isError = false) => ({
   ...(isError ? { isError: true } : {})
 });
 
-server.tool(
+addTool(
   "render",
   "Render a composition (or the whole render queue) in the background with aerender, so After Effects stays usable and progress can be followed with render-status. aerender renders the SAVED project file: unsaved changes are an error unless saveFirst (save now) or allowUnsaved (render the last saved version). A comp already queued in the render queue is rendered with that item's settings. Returns a render id.",
   {
@@ -2687,7 +2759,7 @@ server.tool(
   }
 );
 
-server.tool(
+addTool(
   "render-status",
   "Progress of background renders started with render: state (starting, rendering, done, failed, stopped), frames done of total, percent, elapsed and estimated remaining seconds, output files and errors. Without id it lists the latest renders.",
   {
@@ -2707,7 +2779,7 @@ server.tool(
   }
 );
 
-server.tool(
+addTool(
   "stop-render",
   "Stop a background render started with render. What was rendered so far stays on disk (a movie file may be incomplete).",
   { id: z.string().describe("Render id from render.") },

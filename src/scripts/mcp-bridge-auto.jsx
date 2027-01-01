@@ -318,10 +318,11 @@ function deleteProjectItems(args) {
         if (!names.length && !ids.length) { throw new Error("Give names or itemIds of the items to delete"); }
 
         var targets = [], problems = [], i, j, k;
-        function addTarget(item) {
-            for (var t = 0; t < targets.length; t++) { if (targets[t] === item) { return; } }
-            targets.push(item);
+        function isTarget(item) {
+            for (var t = 0; t < targets.length; t++) { if (targets[t] === item) { return true; } }
+            return false;
         }
+        function addTarget(item) { if (!isTarget(item)) { targets.push(item); } }
         for (i = 0; i < ids.length; i++) {
             var byId = null;
             for (j = 1; j <= proj.numItems; j++) { if (proj.item(j).id === ids[i]) { byId = proj.item(j); break; } }
@@ -370,13 +371,17 @@ function deleteProjectItems(args) {
             var entry = { id: tItem.id, name: tItem.name, type: mcpItemType(tItem), path: mcpItemPath(tItem) };
             if (inside) { entry.note = "inside another folder being deleted"; }
             if (tItem instanceof FolderItem && tItem.numItems > 0) {
-                var contents = 0;
+                // Contents that are on the list themselves do not stand in the way of deleting the folder
+                var contents = 0, unlisted = 0;
                 for (k = 0; k < removed.length; k++) {
                     var p2 = removed[k].parentFolder;
-                    while (p2 && p2 !== proj.rootFolder) { if (p2 === tItem) { contents++; break; } p2 = p2.parentFolder; }
+                    while (p2 && p2 !== proj.rootFolder) { if (p2 === tItem) { contents++; if (!isTarget(removed[k])) { unlisted++; } break; } p2 = p2.parentFolder; }
                 }
                 entry.containedItems = contents;
-                if (!args.force) { blocked.push("Folder '" + tItem.name + "' is not empty (" + contents + " items inside)"); }
+                if (unlisted && !args.force) {
+                    blocked.push("Folder '" + tItem.name + "' is not empty (" + contents + " items inside" +
+                        (unlisted < contents ? ", " + unlisted + " of them not on the list" : "") + ")");
+                }
             }
             report.push(entry);
         }
