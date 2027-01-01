@@ -45,6 +45,38 @@ function createComposition(args) {
 }
 
 // --- createTextLayer (from createTextLayer.jsx) ---
+// Undo a half finished add: a command that fails must not leave an empty layer or effect behind
+function mcpRemoveQuietly(item) {
+    if (item) { try { item.remove(); } catch (e) {} }
+}
+
+// Is this PostScript name really installed? After Effects also lists the missing fonts a project uses (isSubstitute).
+// null = this After Effects version cannot tell.
+function mcpFontInstalled(psName) {
+    if (!app.fonts || typeof app.fonts.getFontsByPostScriptName !== "function") { return null; }
+    var found = app.fonts.getFontsByPostScriptName(psName);
+    for (var i = 0; found && i < found.length; i++) { if (!found[i].isSubstitute) { return true; } }
+    return false;
+}
+
+// PostScript name for a font given as PostScript name ("ArialMT") or as family name ("Arial")
+function mcpResolveFont(name) {
+    if (mcpFontInstalled(name) !== false) { return name; }
+    if (typeof app.fonts.getFontsByFamilyNameAndStyleName === "function") {
+        var byFamily = app.fonts.getFontsByFamilyNameAndStyleName(name, "Regular");
+        for (var i = 0; byFamily && i < byFamily.length; i++) { if (!byFamily[i].isSubstitute) { return byFamily[i].postScriptName; } }
+    }
+    throw new Error("Font '" + name + "' is not installed. Use list-fonts to search.");
+}
+
+// A new text layer starts with whatever the Character panel was last set to (tracking, baseline shift...): plain values instead
+function mcpPlainCharStyle(doc) {
+    var plain = { applyFill: true, applyStroke: false, tracking: 0, baselineShift: 0, autoLeading: true, horizontalScale: 1, verticalScale: 1,
+        tsume: 0, fauxBold: false, fauxItalic: false, allCaps: false, smallCaps: false, superscript: false, subscript: false };
+    // some of these are read-only in older versions
+    for (var k in plain) { if (plain.hasOwnProperty(k)) { try { if (doc[k] !== plain[k]) { doc[k] = plain[k]; } } catch (e) {} } }
+}
+
 // End of a new layer: after the given duration, otherwise the end of the comp
 function mcpSetNewLayerEnd(layer, comp, startTime, duration) {
     if (duration > 0) { layer.outPoint = startTime + duration; }
@@ -52,6 +84,7 @@ function mcpSetNewLayerEnd(layer, comp, startTime, duration) {
 }
 
 function createTextLayer(args) {
+    var textLayer = null; // removed again when a later step fails
     try {
         var compName = args.compName || "";
         var text = args.text || "Text Layer";
@@ -60,14 +93,16 @@ function createTextLayer(args) {
         var color = args.color || [1, 1, 1]; 
         var startTime = args.startTime || 0;
         var duration = args.duration; // default: up to the end of the comp
-        var fontFamily = args.fontFamily || "Arial";
+        var fontFamily = args.fontFamily || "ArialMT"; // PostScript or family name
         var alignment = args.alignment || "center"; 
         // A compName that does not exist is an error (no silent fall back to the active comp)
         var comp = mcpFindComp(args);
         if (!position) { position = [comp.width / 2, comp.height / 2]; }
-        var textLayer = comp.layers.addText(text);
+        fontFamily = mcpResolveFont(fontFamily);
+        textLayer = comp.layers.addText(text);
         var textProp = textLayer.property("ADBE Text Properties").property("ADBE Text Document");
         var textDocument = textProp.value;
+        mcpPlainCharStyle(textDocument);
         textDocument.fontSize = fontSize;
         textDocument.fillColor = color;
         textDocument.font = fontFamily;
@@ -84,12 +119,14 @@ function createTextLayer(args) {
             layer: { name: textLayer.name, index: textLayer.index, type: "text", inPoint: textLayer.inPoint, outPoint: textLayer.outPoint, position: textLayer.property("Position").value }
         }, null, 2);
     } catch (error) {
+        mcpRemoveQuietly(textLayer);
         return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
     }
 }
 
 // --- createShapeLayer (from createShapeLayer.jsx) --- 
 function createShapeLayer(args) {
+    var shapeLayer = null; // removed again when a later step fails
     try {
         var compName = args.compName || "";
         var shapeType = args.shapeType || "rectangle"; 
@@ -105,7 +142,7 @@ function createShapeLayer(args) {
         // A compName that does not exist is an error (no silent fall back to the active comp)
         var comp = mcpFindComp(args);
         if (!position) { position = [comp.width / 2, comp.height / 2]; }
-        var shapeLayer = comp.layers.addShape();
+        shapeLayer = comp.layers.addShape();
         shapeLayer.name = name;
         var contents = shapeLayer.property("Contents"); 
         var shapeGroup = contents.addProperty("ADBE Vector Group");
@@ -119,7 +156,8 @@ function createShapeLayer(args) {
             shapePathProperty.property("Size").setValue(size);
         } else if (shapeType === "polygon" || shapeType === "star") { 
             shapePathProperty = groupContents.addProperty("ADBE Vector Shape - Star");
-            shapePathProperty.property("Type").setValue(shapeType === "polygon" ? 1 : 2); 
+            // 1 = star, 2 = polygon (a polygon has no inner radius)
+            shapePathProperty.property("ADBE Vector Star Type").setValue(shapeType === "star" ? 1 : 2);
             shapePathProperty.property("Points").setValue(points);
             shapePathProperty.property("Outer Radius").setValue(size[0] / 2);
             if (shapeType === "star") { shapePathProperty.property("Inner Radius").setValue(size[0] / 3); }
@@ -141,12 +179,14 @@ function createShapeLayer(args) {
             layer: { name: shapeLayer.name, index: shapeLayer.index, type: "shape", shapeType: shapeType, inPoint: shapeLayer.inPoint, outPoint: shapeLayer.outPoint, position: shapeLayer.property("Position").value }
         }, null, 2);
     } catch (error) {
+        mcpRemoveQuietly(shapeLayer);
         return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
     }
 }
 
 // --- createCamera ---
 function createCamera(args) {
+    var cameraLayer = null; // removed again when a later step fails
     try {
         var compName = args.compName || "";
         var name = args.name || "Camera";
@@ -159,7 +199,7 @@ function createCamera(args) {
         var comp = mcpFindComp(args);
 
         var centerPoint = [comp.width / 2, comp.height / 2];
-        var cameraLayer = comp.layers.addCamera(name, centerPoint);
+        cameraLayer = comp.layers.addCamera(name, centerPoint);
         cameraLayer.property("Camera Options").property("Zoom").setValue(zoom);
 
         if (oneNode) {
@@ -192,6 +232,7 @@ function createCamera(args) {
             layer: result
         }, null, 2);
     } catch (error) {
+        mcpRemoveQuietly(cameraLayer);
         return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
     }
 }
@@ -496,6 +537,7 @@ function setLayerMask(args) {
 
 // --- createSolidLayer (from createSolidLayer.jsx) ---
 function createSolidLayer(args) {
+    var solidLayer = null; // removed again when a later step fails
     try {
         var compName = args.compName || "";
         var color = args.color || [1, 1, 1]; 
@@ -509,7 +551,6 @@ function createSolidLayer(args) {
         var comp = mcpFindComp(args);
         if (!position) { position = [comp.width / 2, comp.height / 2]; }
         if (!size) { size = [comp.width, comp.height]; }
-        var solidLayer;
         if (isAdjustment) {
             solidLayer = comp.layers.addSolid([0, 0, 0], name, size[0], size[1], 1);
             solidLayer.adjustmentLayer = true;
@@ -524,6 +565,7 @@ function createSolidLayer(args) {
             layer: { name: solidLayer.name, index: solidLayer.index, type: isAdjustment ? "adjustment" : "solid", inPoint: solidLayer.inPoint, outPoint: solidLayer.outPoint, position: solidLayer.property("Position").value, isAdjustment: solidLayer.adjustmentLayer }
         }, null, 2);
     } catch (error) {
+        mcpRemoveQuietly(solidLayer && solidLayer.source); // takes the layer with it
         return JSON.stringify({ status: "error", message: error.toString() }, null, 2);
     }
 }
@@ -886,6 +928,12 @@ function setLayerKeyframe(args) {
             value = docAtTime;
         }
         property.setValueAtTime(timeInSeconds, value);
+        if (timeInSeconds < 0 || timeInSeconds >= comp.duration) {
+            mcpAddLayerWarning("The keyframe at " + timeInSeconds + "s is outside the composition (0 - " + mcpRound(comp.duration) + "s)");
+        }
+        if (property.expressionEnabled && property.expression) {
+            mcpAddLayerWarning("'" + propertyName + "' has an active expression, which can override this keyframe. Remove it with set-expression and an empty expression.");
+        }
 
         return JSON.stringify({ success: true, message: "Keyframe set for '" + propertyName + "' on layer '" + layer.name + "' at " + timeInSeconds + "s." });
     } catch (e) {
@@ -1099,49 +1147,33 @@ function applyEffect(args) {
     }
 }
 
-// Helper function to apply effect settings
+// Helper function to apply effect settings. A setting that does not exist or cannot be set becomes a warning in the result.
 function applyEffectSettings(effect, settings) {
-    // Skip if no settings are provided
-    if (!settings) return;
-    var hasKeys = false;
-    for (var k in settings) { if (settings.hasOwnProperty(k)) { hasKeys = true; break; } }
-    if (!hasKeys) return;
-    
-    // Iterate through all provided settings
+    if (!settings) { return; }
     for (var propName in settings) {
-        if (settings.hasOwnProperty(propName)) {
-            try {
-                // Find the property in the effect
-                var property = null;
-                
-                // Try direct property access first
-                try {
-                    property = effect.property(propName);
-                } catch (e) {
-                    // If direct access fails, search through all properties
-                    for (var i = 1; i <= effect.numProperties; i++) {
-                        var prop = effect.property(i);
-                        if (prop.name === propName) {
-                            property = prop;
-                            break;
-                        }
-                    }
-                }
-                
-                // Set the property value if found
-                if (property && property.setValue) {
-                    property.setValue(settings[propName]);
-                }
-            } catch (e) {
-                // Log error but continue with other properties
-                $.writeln("Error setting effect property '" + propName + "': " + e.toString());
+        if (!settings.hasOwnProperty(propName)) { continue; }
+        var property = null;
+        try { property = effect.property(propName); } catch (e) {}
+        if (!property || !property.setValue) {
+            var names = [];
+            for (var i = 1; i <= effect.numProperties; i++) {
+                var p = effect.property(i);
+                if (p.propertyType === PropertyType.PROPERTY && p.name) { names.push(p.name); }
             }
+            mcpAddLayerWarning("'" + effect.name + "' has no setting '" + propName + "'; it was ignored. Settings: " + names.join(", "));
+            continue;
+        }
+        try {
+            property.setValue(settings[propName]);
+        } catch (e2) {
+            mcpAddLayerWarning("'" + effect.name + "' setting '" + propName + "' was not changed: " + e2.toString());
         }
     }
 }
 
 // --- applyEffectTemplate (from applyEffectTemplate.jsx) ---
 function applyEffectTemplate(args) {
+    var layer = null, addedIndices = []; // effects to remove again when a later one fails
     try {
         // Extract parameters
         var templateName = args.templateName; // Name of the template to apply
@@ -1156,73 +1188,83 @@ function applyEffectTemplate(args) {
         if ((args.layerIndex === undefined || args.layerIndex === null) && !args.layerName) {
             throw new Error("layerIndex or layerName is required");
         }
-        var layer = mcpFindLayer(comp, args);
+        layer = mcpFindLayer(comp, args);
         
-        // Template definitions
+        // A custom setting (0 counts too) or the template's default
+        var usedSettings = {};
+        function custom(key, standard) {
+            usedSettings[key] = true;
+            return (customSettings[key] !== undefined && customSettings[key] !== null) ? customSettings[key] : standard;
+        }
+        // Glow Threshold and shadow Opacity show as percent in After Effects, but scripts read and write 0-255
+        function percent(value) { return value * 255 / 100; }
+
+        // Template definitions. Each one is a function, so that only the chosen one reads customSettings
         var templates = {
             // Blur effects
-            "gaussian-blur": {
+            "gaussian-blur": function () { return {
                 effectMatchName: "ADBE Gaussian Blur 2",
                 settings: {
-                    "Blurriness": customSettings.blurriness || 20
+                    "Blurriness": custom("blurriness", 20)
                 }
-            },
-            "directional-blur": {
-                effectMatchName: "ADBE Directional Blur",
+            }; },
+            "directional-blur": function () { return {
+                effectMatchName: "ADBE Motion Blur", // = Directional Blur
                 settings: {
-                    "Direction": customSettings.direction || 0,
-                    "Blur Length": customSettings.length || 10
+                    "Direction": custom("direction", 0),
+                    "Blur Length": custom("length", 10)
                 }
-            },
+            }; },
             
             // Color correction effects
-            "color-balance": {
+            "color-balance": function () { return {
                 effectMatchName: "ADBE Color Balance (HLS)",
                 settings: {
-                    "Hue": customSettings.hue || 0,
-                    "Lightness": customSettings.lightness || 0,
-                    "Saturation": customSettings.saturation || 0
+                    "Hue": custom("hue", 0),
+                    "Lightness": custom("lightness", 0),
+                    "Saturation": custom("saturation", 0)
                 }
-            },
-            "brightness-contrast": {
+            }; },
+            "brightness-contrast": function () { return {
                 effectMatchName: "ADBE Brightness & Contrast 2",
                 settings: {
-                    "Brightness": customSettings.brightness || 0,
-                    "Contrast": customSettings.contrast || 0,
-                    "Use Legacy": false
+                    "Brightness": custom("brightness", 0),
+                    "Contrast": custom("contrast", 0),
+                    "ADBE Brightness & Contrast 2-0003": false // Use Legacy
                 }
-            },
-            "curves": {
+            }; },
+            "curves": function () { return {
                 effectMatchName: "ADBE CurvesCustom",
-                // Curves are complex and would need special handling
-            },
+                settings: {},
+                note: "A script cannot set the curve itself: the effect is neutral until you shape it in Effect Controls"
+            }; },
             
             // Stylistic effects
-            "glow": {
+            "glow": function () { return {
                 effectMatchName: "ADBE Glo2",
                 settings: {
-                    "Glow Threshold": customSettings.threshold || 50,
-                    "Glow Radius": customSettings.radius || 15,
-                    "Glow Intensity": customSettings.intensity || 1
+                    "Glow Threshold": percent(custom("threshold", 50)),
+                    "Glow Radius": custom("radius", 15),
+                    "Glow Intensity": custom("intensity", 1)
                 }
-            },
-            "drop-shadow": {
+            }; },
+            "drop-shadow": function () { return {
                 effectMatchName: "ADBE Drop Shadow",
                 settings: {
-                    "Shadow Color": customSettings.color || [0, 0, 0, 1],
-                    "Opacity": customSettings.opacity || 50,
-                    "Direction": customSettings.direction || 135,
-                    "Distance": customSettings.distance || 10,
-                    "Softness": customSettings.softness || 10
+                    "Shadow Color": custom("color", [0, 0, 0, 1]),
+                    "Opacity": percent(custom("opacity", 50)),
+                    "Direction": custom("direction", 135),
+                    "Distance": custom("distance", 10),
+                    "Softness": custom("softness", 10)
                 }
-            },
+            }; },
             
             // Common effect chains
-            "cinematic-look": {
+            "cinematic-look": function () { return {
                 effects: [
                     {
-                        effectMatchName: "ADBE CurvesCustom",
-                        settings: {}
+                        effectMatchName: "ADBE Brightness & Contrast 2",
+                        settings: { "Contrast": 15 }
                     },
                     {
                         effectMatchName: "ADBE Vibrance",
@@ -1232,14 +1274,14 @@ function applyEffectTemplate(args) {
                         }
                     }
                 ]
-            },
-            "text-pop": {
+            }; },
+            "text-pop": function () { return {
                 effects: [
                     {
                         effectMatchName: "ADBE Drop Shadow",
                         settings: {
                             "Shadow Color": [0, 0, 0, 1],
-                            "Opacity": 75,
+                            "Opacity": percent(75),
                             "Distance": 5,
                             "Softness": 10
                         }
@@ -1247,70 +1289,46 @@ function applyEffectTemplate(args) {
                     {
                         effectMatchName: "ADBE Glo2",
                         settings: {
-                            "Glow Threshold": 50,
+                            "Glow Threshold": percent(50),
                             "Glow Radius": 10,
                             "Glow Intensity": 1.5
                         }
                     }
                 ]
-            }
+            }; }
         };
         
         // Check if the requested template exists
-        var template = templates[templateName];
-        if (!template) {
-            var availableTemplates = Object.keys(templates).join(", ");
+        if (!templates.hasOwnProperty(templateName)) {
+            var names = [];
+            for (var t in templates) { if (templates.hasOwnProperty(t)) { names.push(t); } }
+            var availableTemplates = names.join(", ");
             throw new Error("Template '" + templateName + "' not found. Available templates: " + availableTemplates);
         }
+        var template = templates[templateName]();
         
-        var appliedEffects = [];
-        
-        // Apply single effect or multiple effects based on template structure
-        if (template.effectMatchName) {
-            // Single effect template
-            var effect = layer.Effects.addProperty(template.effectMatchName);
-            
-            // Apply settings
-            for (var propName in template.settings) {
-                try {
-                    var property = effect.property(propName);
-                    if (property) {
-                        property.setValue(template.settings[propName]);
-                    }
-                } catch (e) {
-                    $.writeln("Warning: Could not set " + propName + " on effect " + effect.name + ": " + e);
-                }
+        for (var key in customSettings) {
+            if (customSettings.hasOwnProperty(key) && !usedSettings[key]) {
+                var known = [];
+                for (var u in usedSettings) { if (usedSettings.hasOwnProperty(u)) { known.push(u); } }
+                mcpAddLayerWarning("Template '" + templateName + "' has no custom setting '" + key + "'; it was ignored. " +
+                    (known.length ? "Settings: " + known.join(", ") : "It takes no custom settings"));
             }
-            
+        }
+
+        var appliedEffects = [];
+        var effectList = template.effects || [template];
+        for (var i = 0; i < effectList.length; i++) {
+            var effect = layer.Effects.addProperty(effectList[i].effectMatchName);
+            addedIndices.push(effect.propertyIndex);
+            applyEffectSettings(effect, effectList[i].settings);
             appliedEffects.push({
                 name: effect.name,
                 matchName: effect.matchName
             });
-        } else if (template.effects) {
-            // Multiple effects template
-            for (var i = 0; i < template.effects.length; i++) {
-                var effectData = template.effects[i];
-                var effect = layer.Effects.addProperty(effectData.effectMatchName);
-                
-                // Apply settings
-                for (var propName in effectData.settings) {
-                    try {
-                        var property = effect.property(propName);
-                        if (property) {
-                            property.setValue(effectData.settings[propName]);
-                        }
-                    } catch (e) {
-                        $.writeln("Warning: Could not set " + propName + " on effect " + effect.name + ": " + e);
-                    }
-                }
-                
-                appliedEffects.push({
-                    name: effect.name,
-                    matchName: effect.matchName
-                });
-            }
         }
-        
+        if (template.note) { mcpAddLayerWarning(template.note); }
+
         return JSON.stringify({
             status: "success",
             message: "Effect template '" + templateName + "' applied successfully",
@@ -1325,6 +1343,9 @@ function applyEffectTemplate(args) {
             }
         }, null, 2);
     } catch (error) {
+        for (var x = addedIndices.length - 1; x >= 0; x--) {
+            try { layer.property("ADBE Effect Parade").property(addedIndices[x]).remove(); } catch (eR) {}
+        }
         return JSON.stringify({
             status: "error",
             message: error.toString()
@@ -1701,11 +1722,17 @@ function mcpFindComp(args) {
         throw new Error("Composition not found at index " + args.compIndex);
     }
     if (args.compName) {
+        var first = null, firstIndex = 0, count = 0;
         for (var i = 1; i <= app.project.numItems; i++) {
             var item = app.project.item(i);
-            if (item instanceof CompItem && item.name === args.compName) { return item; }
+            if (item instanceof CompItem && item.name === args.compName) { count++; if (!first) { first = item; firstIndex = i; } }
         }
-        throw new Error("No composition found with name '" + args.compName + "'");
+        if (!first) { throw new Error("No composition found with name '" + args.compName + "'"); }
+        if (count > 1) {
+            mcpAddLayerWarning(count + " compositions are named '" + args.compName + "'; used the first one (compIndex " + firstIndex +
+                "). Use compIndex to pick another.");
+        }
+        return first;
     }
     if (app.project.activeItem instanceof CompItem) { return app.project.activeItem; }
     throw new Error("No composition specified and no active composition");
@@ -2710,9 +2737,8 @@ function setTextStyle(args) {
 
         // After Effects accepts any font name and then shows the text as a missing font,
         // so check that the font is installed before applying anything.
-        if (psName && app.fonts && typeof app.fonts.getFontsByPostScriptName === "function") {
-            var installed = app.fonts.getFontsByPostScriptName(psName);
-            if (!installed || installed.length === 0) {
+        if (psName) {
+            if (mcpFontInstalled(psName) === false) {
                 var hint = mcpSimilarFonts(psName, 8);
                 throw new Error("Font '" + psName + "' is not installed." +
                     (hint.length ? " Similar installed fonts: " + hint.join(", ") + "." : "") +

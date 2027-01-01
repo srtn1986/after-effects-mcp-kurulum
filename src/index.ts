@@ -827,7 +827,7 @@ server.tool(
       "cinematic-look",
       "text-pop"
     ]).describe("Name of the effect template to apply."),
-    customSettings: z.record(z.string(), z.unknown()).optional().describe("Optional custom settings to override defaults.")
+    customSettings: z.record(z.string(), z.unknown()).optional().describe("Optional settings instead of the defaults. gaussian-blur: blurriness; directional-blur: direction, length; color-balance: hue, lightness, saturation; brightness-contrast: brightness, contrast; glow: threshold (percent), radius, intensity; drop-shadow: color [r,g,b,1] 0-1, opacity (percent), direction, distance, softness. The others take none.")
   },
   async (parameters) => queueAndWait("applyEffectTemplate", parameters)
 );
