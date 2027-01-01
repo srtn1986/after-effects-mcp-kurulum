@@ -1481,7 +1481,7 @@ server.tool(
         outline.warp = outline.warp.map(b => b.map(([px, py]) => [px / kx, py / ky] as P2));
         quads = outline.warp.map(b => [b[0], b[3], b[6], b[9]] as Quad);
       } else if (params.perspective) {
-        const qs = smoothQuads(calmQuads(frames, trackSequenceQuad(frames, prep.referenceIndex, regionA, trackOpts)), params.smoothing ?? 0);
+        const qs = smoothQuads(calmQuads(frames, trackSequenceQuad(frames, prep.referenceIndex, regionA, trackOpts), prep.referenceIndex), params.smoothing ?? 0);
         quads = qs.map(x => x.q.map(([px, py]) => [px / kx, py / ky]) as Quad);
         samples = qs.map(x => ({ ...quadToParams(x.q, regionA.w, regionA.h), score: x.score, lost: x.lost }));
       } else {
@@ -2360,6 +2360,19 @@ function timecodeToFrames(tc: string, fps: number): number {
   return ((p[0] * 60 + p[1]) * 60 + p[2]) * r + p[3];
 }
 
+// A movie that was not finished: After Effects writes H.264 as <name><uuid>.m4v (sound: .aac) and only makes the real
+// file at the end. Returns what is left of this render next to the planned output.
+function partialFiles(output: string, startedAt: number): string[] {
+  const dir = path.dirname(output), stem = path.basename(output, path.extname(output)).normalize("NFC");
+  const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.\w+$/i;
+  try {
+    return fs.readdirSync(dir)
+      .filter(f => { const n = f.normalize("NFC"); return n.startsWith(stem) && uuid.test(n.slice(stem.length)); })
+      .map(f => path.join(dir, f))
+      .filter(f => { try { return fs.statSync(f).mtimeMs >= startedAt; } catch { return false; } });
+  } catch { return []; }
+}
+
 function readRender(meta: RenderMeta) {
   let log = "";
   try {
@@ -2449,8 +2462,22 @@ function readRender(meta: RenderMeta) {
     status.outputs = outputs.map(o => {
       let size: number | null = null;
       try { size = fs.statSync(o).size; } catch { /* not there (yet), or a sequence pattern */ }
-      return { file: o, sizeMB: size === null ? null : Math.round(size / 10485.76) / 100 };
+      const mb = (bytes: number) => Math.round(bytes / 10485.76) / 100;
+      const partial = size === null && (state === "stopped" || state === "failed") ? partialFiles(o, meta.startedAt) : [];
+      return {
+        file: o, sizeMB: size === null ? null : mb(size),
+        ...(partial.length ? {
+          note: "This file was not made; the unfinished render is in partialFiles (H.264: raw video without sound that ffmpeg can read, most players cannot).",
+          partialFiles: partial.map(f => { let b = 0; try { b = fs.statSync(f).size; } catch { /* gone */ } return { file: f, sizeMB: mb(b) }; })
+        } : {})
+      };
     });
+    // The output module decides the format: say so when that is not the extension that was asked for
+    const at = meta.command.indexOf("-output"), asked = at >= 0 ? path.extname(meta.command[at + 1] ?? "") : "";
+    const got = path.extname(outputs[outputs.length - 1]);
+    if (asked && got && asked.toLowerCase() !== got.toLowerCase()) {
+      status.warning = `The output is ${got}, not ${asked} as asked: the output module template decides the format. For another format give outputModuleTemplate (e.g. 'High Quality with Alpha' writes .mov).`;
+    }
   }
   if (meta.straightAlpha) {
     status.straightAlpha = straight ?? (state === "converting" ? { converting: straightLines.filter(l => l.startsWith("converting")).pop() ?? "starting" } : null);

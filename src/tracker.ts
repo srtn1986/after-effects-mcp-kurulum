@@ -693,7 +693,9 @@ function quadStep(A: Gray, B: Gray, q: Quad, start: ArrayLike<number>): { d: Flo
   return { d, info, err };
 }
 
-export function calmQuads(frames: Gray[], samples: QuadSample[]): QuadSample[] {
+// refIdx: the frame the area was marked on. Its corners are given, not measured, so they stay where they are and the
+// neighbour steps carry that to the other frames.
+export function calmQuads(frames: Gray[], samples: QuadSample[], refIdx = -1): QuadSample[] {
   const N = samples.length;
   if (N < 5) return samples;
   const flat = (q: Quad) => Float64Array.from(q.flat()), X = samples.map(s => flat(s.q));
@@ -720,10 +722,10 @@ export function calmQuads(frames: Gray[], samples: QuadSample[]): QuadSample[] {
   const off = steps.map((s, i) => (s.held ? form(s.info, X[i + 1].map((v, k) => v - X[i][k] - s.d[k])) : -1)).filter(v => v >= 0).sort((a, b) => a - b);
   if (off.length < 4) return samples;
   const ratio = Math.max(0.5, off[off.length >> 1] / 7.34 / 2), none = eye(1e-8);
-  const infoAt = X.map((_, i) => { const a = steps[i - 1], b = steps[i], s = b?.held ? b : a?.held ? a : null; return samples[i].lost || !s ? (samples[i].lost ? none : eye(1)) : s.info.map((v, k) => v / ratio + (k % 9 ? 0 : 1e-8)); });
+  const infoAt = X.map((_, i) => { if (i === refIdx) return eye(1e6); const a = steps[i - 1], b = steps[i], s = b?.held ? b : a?.held ? a : null; return samples[i].lost || !s ? (samples[i].lost ? none : eye(1)) : s.info.map((v, k) => v / ratio + (k % 9 ? 0 : 1e-8)); });
   let Y = X.map(x => x.slice());
   for (let it = 0; it < 8; it++) {
-    const D = infoAt.map((m, i) => { const w = it && !samples[i].lost ? 1 / (1 + form(m, X[i].map((v, k) => v - Y[i][k])) / 24) : 1; return m.map(v => v * w); });
+    const D = infoAt.map((m, i) => { const w = it && !samples[i].lost && i !== refIdx ? 1 / (1 + form(m, X[i].map((v, k) => v - Y[i][k])) / 24) : 1; return m.map(v => v * w); });
     const b = D.map((m, i) => mulVec(m, X[i])), E: Mat[] = [];
     steps.forEach((s, i) => {
       // a measured step hardly ever gives way: when the reference match changes its mind, the change spreads out
